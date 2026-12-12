@@ -1,0 +1,13 @@
+# Settings for dedup (invented values). Copy this file, change the values,
+# and point the tool at it with --settings FILE, the DEDUP_SETTINGS variable,
+# or the default place ~/.config/dedup/settings.toml.
+
+# A sops file with two kinds of entry:
+#   jmap_url                  the server address, for example https://mail.example.org
+#   mailboxes.<account name>  the password of that account
+# A leading ~/ means the home directory of the user running the tool.
+secrets_file = "~/secrets/mail.yml"
+
+# The accounts (JMAP user names) the tool may act on. `--all` means all of
+# them; `--account NAME` must name one of them.
+accounts = ["alice", "bob", "shared"]
