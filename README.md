@@ -38,9 +38,12 @@ The file is found in this order: `--settings FILE`, the `DEDUP_SETTINGS` environ
 
 Needs `curl` and `sops` on the path.
 
-## Build and test
+## Build, run, release
 
-    cargo test
+    cargo build --release --locked    # the binary is target/release/dedup
+    cargo test --locked
+
+Run `dedup check --all` first (read-only), then `dedup apply --all --yes`. There is no binary release yet: version 0.1.0 is the source. When a release is published it will follow the family's rule (a static binary and `SHA256SUMS` on the release page); a deployment then pins its version and checksum and compiles nothing. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Licence
 
