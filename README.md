@@ -9,6 +9,8 @@ Mail checks, canaries and the command line (the `c` letter of the mail family). 
 
 Exit codes: 0 success, 1 any account failed, 2 usage, unknown account or unusable settings, 3 `apply` without `--yes`.
 
+**What belongs here and what in `cmlv`:** `cmlc` holds the checks and tools that work on our own mail from the inside (our accounts, mailboxes and server); a check of how the rest of the world sees our mail (acceptance at another provider, SPF, DKIM, DMARC) belongs in [`cmlv`](https://git.corbet.ch/corbet-mail/cmlv).
+
 ## What it looks at
 
 - **Duplicate messages.** Two messages of one account with the same Message-ID, the same set of mailboxes and the same size are a candidate pair. The earlier one (by receive time, then by id) is kept. The later one is a duplicate only when the SHA-256 of both blobs is equal; that hash check alone decides for a message without a Message-ID.
