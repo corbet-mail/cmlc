@@ -2,17 +2,27 @@
 name = "cmlc"
 version = "0.1.0"
 edition = "2024"
-description = "Mail checks and command line: dedup finds duplicate messages and shadow mailboxes in JMAP accounts and tidies them"
+description = "Mail checks and command line: questions to a person's mail for people and agents, and dedup"
 license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
 repository = "https://git.corbet.ch/corbet-mail/cmlc"
 readme = "README.md"
+
+[[bin]]
+name = "cmlc"
+path = "src/bin_cmlc/main.rs"
 
 [[bin]]
 name = "dedup"
 path = "src/main.rs"
 
 [dependencies]
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+# Paths for now, until cmlb is published.
+cmlb = { path = "../cmlb" }
+cmll = { git = "https://git.corbet.ch/corbet-mail/cmll.git", rev = "6e0f95521414d2010f9ed875052c34a35addaee5" }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+jiff = "1"

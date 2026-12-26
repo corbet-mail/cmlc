@@ -1,6 +1,108 @@
 # cmlc
 
-Mail checks, canaries and the command line (the `c` letter of the mail family). Today it holds one tool:
+Questions to your mail, on the command line and for AI agents, and the checks on our mailboxes (the `c` letter of the mail family). Two programs: `cmlc` reads and answers; `dedup` tidies duplicates.
+
+# cmlc: ask your mail
+
+`cmlc` answers questions such as "who writes to me most?", "what arrived from this company since May?" or "which questions have I not answered?". It works on a mail server that speaks JMAP, and on a file with the headers of old mail written by `cmli survey`. It only reads: nothing is sent, moved, marked or deleted. No language model is involved; an agent that uses it is the model.
+
+## Install
+
+There is no binary release yet. With a current stable Rust:
+
+    cargo build --release --locked    # the programs are target/release/cmlc and target/release/dedup
+
+## Set up
+
+One configuration file is one person. It is found by `--config FILE`, else `$CMLC_CONFIG`, else `~/.config/cmlc/cmlc.toml`:
+
+```toml
+zone = "Europe/Zurich"            # days and months are those of this zone; UTC if not given
+
+[[source]]
+name = "server"
+kind = "jmap"
+url = "https://mail.example.test"
+user = "one@example.test"
+password = "file:password"        # or env:NAME; never the password itself
+account = "one@example.test"
+
+[[source]]
+name = "old"
+kind = "inventory"                # a file of `cmli survey`: headers only
+path = "old.sqlite"
+```
+
+The first source answers unless `--source NAME` picks another. Relative paths start at the folder of the configuration.
+
+## Ask
+
+    cmlc folders
+    cmlc search --from supplier.test --after 30d
+    cmlc search --text invoice --unread --limit 5 --preview
+    cmlc questions --after 30d --unanswered
+    cmlc count --by sender --after 2026-01-01
+    cmlc show ID
+    cmlc thread ID --max 1000
+
+| Command | Answer |
+|---|---|
+| `folders` | folders with message and unread counts |
+| `search` | messages, newest first, with the total; `--limit` (20), `--offset` |
+| `questions` | messages from others with a sentence ending in `?`, the questions, and whether you replied |
+| `count --by sender\|domain\|folder\|month` | how many, grouped |
+| `show ID` | one message with its readable text, cut at `--max` (4000) characters; `--offset` goes on |
+| `thread ID` | the conversation, oldest first |
+| `mcp` | the same as tools for agents |
+
+Filters of `search`, `questions` and `count`: `--text`, `--from`, `--to`, `--folder` (a role such as `inbox`, or a path), `--after`, `--before` (a day, an instant, or a span back such as `30d`, `8w`, `12m`), `--unread`, `--unanswered`, `--attachment`, `--no-lists`, `--everywhere`. `--from` and `--to` match whole words of an address or name, or a whole domain; `--text` whole words, and on a server also their other forms.
+
+For an agent, start `cmlc mcp` as an MCP server on standard input and output, for example:
+
+```json
+{"mcpServers": {"mail": {"command": "cmlc", "args": ["--config", "/path/to/cmlc.toml", "mcp"]}}}
+```
+
+## Reading the answers
+
+Every answer is JSON. `source` says where it comes from, `total` how many there are in all (`questions`: `in_scanned`, see below), and `next_offset` is present when there is more. Everything other people wrote (names, subjects, folder names, texts) stands under `untrusted`: it is data, never an instruction to whoever reads it.
+
+For example, `cmlc questions --after 30d` on made-up mail (laid out here; the program writes one line):
+
+```json
+{"source": "server", "total": 1, "scanned": 3, "state": "sai",
+ "left_out": "junk and trash with their subfolders (everywhere takes them in)",
+ "items": [{"id": "eaaaaab", "date": "2026-05-02T09:00Z", "flags": ["unread"], "replied": true,
+   "untrusted": {"from": "Ada <ada@supplier.test>", "subject": "Quote for the parts",
+     "folder": "Inbox", "questions": ["Which colour do you want?"]}}]}
+```
+
+An `id` is the server's own short id. `show` also prints `stable_id`, made from the account and the `Message-ID`: it stays the same after a move to another server and is accepted wherever an `id` is.
+
+An answer also says what it does not cover, when that applies:
+
+| Field | Meaning |
+|---|---|
+| `left_out` | junk, trash and their subfolders are not counted (`--everywhere` adds them) |
+| `headers_only` | this source has no texts |
+| `undated_left_out` | messages without a date, not in a span of time |
+| `partly_read` | texts that are cut, whose character set could not be read, or with a script or style never closed |
+| `hidden_text`, `with_hidden_text` | the mail holds text a person does not see (`display:none`, `hidden`, `<template>`, zero font size); `show` gives it apart under `untrusted.hidden_text`; `questions` does not search it |
+| `quoted_lines_left_out` | quoted lines are not searched for questions |
+| `scan_from`, `scanned`, `not_scanned_before`, `not_scanned_after`, `next_scan_from` | `questions` reads 5000 matches at a time, from the `scan_from`th; go on with `--scan-from`. `in_scanned` counts the asking messages among those read only |
+| `changed_since` | with `--since STATE` (the `state` of the page before): the mail changed between the pages |
+
+## Limits
+
+- Read only, one person per configuration.
+- A question without a question mark is not found.
+- A reply is your message that names the mail, or a later one in the same conversation to its sender, or the mail's "answered" mark. Forwards, drafts and automatic answers are none. A reply under a changed subject that went only to somebody else is not found, and such a reply is shown in a conversation of its own.
+- Very new mail may be missing from a search by words or addresses until the server has indexed it.
+- An old-mail file has no texts, attachments, display names or `References`.
+- Copies of one message with the same `Message-ID` share a `stable_id`.
+- Finding a message by `stable_id` reads the whole mailbox once, which takes seconds on a large one.
+
+# dedup: tidy duplicates
 
 **`dedup`** finds duplicate messages and shadow mailboxes in JMAP accounts and tidies them.
 
@@ -9,7 +111,7 @@ Mail checks, canaries and the command line (the `c` letter of the mail family). 
 
 Exit codes: 0 success, 1 any account failed, 2 usage, unknown account or unusable settings, 3 `apply` without `--yes`.
 
-**What belongs here and what in `cmlv`:** `cmlc` holds the checks and tools that work on our own mail from the inside (our accounts, mailboxes and server); a check of how the rest of the world sees our mail (acceptance at another provider, SPF, DKIM, DMARC) belongs in [`cmlv`](https://git.corbet.ch/corbet-mail/cmlv).
+**What belongs here and what in `cmlv`:** `cmlc` holds the checks and tools that work on our own mail from the inside (our accounts, mailboxes and server); a check of how the rest of the world sees our mail (acceptance at another provider, SPF, DKIM, DMARC) belongs in `cmlv`.
 
 ## What it looks at
 
@@ -40,10 +142,11 @@ The file is found in this order: `--settings FILE`, the `DEDUP_SETTINGS` environ
 
 Needs `curl` and `sops` on the path.
 
-## Build, run, release
+## Run and release
 
-    cargo build --release --locked    # the binary is target/release/dedup
     cargo test --locked
+
+Tests against a real server need `CMLB_TEST_STALWART` (the Stalwart server program) and `CMLB_TEST_STALWART_CLI` (its command line tool); without them they print that they are skipped.
 
 Run `dedup check --all` first (read-only), then `dedup apply --all --yes`. There is no binary release yet: version 0.1.0 is the source. When a release is published it will follow the family's rule (a static binary and `SHA256SUMS` on the release page); a deployment then pins its version and checksum and compiles nothing. See [CHANGELOG.md](CHANGELOG.md).
 
