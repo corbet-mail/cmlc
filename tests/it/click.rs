@@ -1,0 +1,687 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! The tools as an agent uses them: the real `cmlc mcp` against a made-up mail server of 100,000 old and a few
+//! recent messages, which counts what is asked of it. All people are made up.
+
+use crate::program::{Scratch, configure};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+const ME: &str = "me@example.org";
+const ANNA: [&str; 2] = ["anna@example.org", "anna.keller@work.example"];
+/// Old mail, before anything a test names: many where the question is what is read, few elsewhere.
+const OLD: usize = 100_000;
+const FEW: usize = 1_000;
+
+#[derive(Default, Clone)]
+struct Mail {
+    id: String,
+    thread: String,
+    folder: &'static str,
+    from: String,
+    to: String,
+    received: String,
+    subject: String,
+    message_id: String,
+    in_reply_to: Option<String>,
+    seen: bool,
+    list: bool,
+    auto: bool,
+    attachment: Option<&'static str>,
+    text: String,
+}
+
+#[derive(Default)]
+struct Store {
+    mail: Vec<Mail>,
+    by_id: HashMap<String, usize>,
+    threads: HashMap<String, Vec<String>>,
+    /// The matches of a query, so that paging through them is quick.
+    queried: HashMap<String, Vec<String>>,
+    /// HTTP requests to the API.
+    requests: usize,
+    /// Messages handed out by `Email/get`.
+    served: usize,
+}
+
+impl Store {
+    fn put(&mut self, mut m: Mail) {
+        m.id = format!("m{}", self.mail.len());
+        if m.thread.is_empty() {
+            m.thread = format!("t{}", self.mail.len());
+        }
+        m.message_id = format!("{}@mail.example", m.id);
+        self.by_id.insert(m.id.clone(), self.mail.len());
+        self.threads
+            .entry(m.thread.clone())
+            .or_default()
+            .push(m.id.clone());
+        self.mail.push(m);
+    }
+
+    fn holds(m: &Mail, f: &Value) -> bool {
+        if f.is_null() {
+            return true;
+        }
+        if let Some(op) = f["operator"].as_str() {
+            let mut all = f["conditions"].as_array().unwrap().iter();
+            return match op {
+                "AND" => all.all(|c| Store::holds(m, c)),
+                _ => all.any(|c| Store::holds(m, c)),
+            };
+        }
+        let (key, want) = f.as_object().unwrap().iter().next().unwrap();
+        let has = |text: &str| {
+            text.to_lowercase()
+                .contains(&want.as_str().unwrap().to_lowercase())
+        };
+        match key.as_str() {
+            "inMailbox" => want == m.folder,
+            "inMailboxOtherThan" => !want.as_array().unwrap().iter().any(|f| f == m.folder),
+            "after" => m.received.as_str() >= want.as_str().unwrap(),
+            "before" => m.received.as_str() < want.as_str().unwrap(),
+            "from" => has(&m.from),
+            "to" => has(&m.to),
+            "cc" | "bcc" => false,
+            "text" => has(&m.subject) || has(&m.text),
+            "notKeyword" => want != "$seen" || !m.seen,
+            "hasAttachment" => m.attachment.is_some(),
+            other => panic!("filter {other}"),
+        }
+    }
+
+    fn email(&self, m: &Mail, bodies: bool) -> Value {
+        let mut v = json!({"id": m.id, "threadId": m.thread, "mailboxIds": {m.folder: true},
+            "keywords": {}, "messageId": [m.message_id], "from": [{"email": m.from}],
+            "to": [{"email": m.to}], "receivedAt": m.received, "subject": m.subject, "size": 100,
+            "preview": m.text, "hasAttachment": m.attachment.is_some(), "attachments": []});
+        if m.seen {
+            v["keywords"]["$seen"] = json!(true);
+        }
+        if let Some(id) = &m.in_reply_to {
+            v["inReplyTo"] = json!([id]);
+            v["references"] = json!([id]);
+        }
+        if m.list {
+            v["header:List-Id:asText"] = json!("<news.letters.example>");
+        }
+        if m.auto {
+            v["header:Auto-Submitted:asText"] = json!("auto-replied");
+        }
+        if let Some(name) = m.attachment {
+            v["attachments"] =
+                json!([{"partId": "2", "name": name, "type": "application/pdf", "size": 9}]);
+        }
+        if bodies {
+            v["textBody"] = json!([{"partId": "1", "type": "text/plain"}]);
+            v["bodyValues"] = json!({"1": {"value": m.text}});
+        }
+        v
+    }
+
+    fn method(&mut self, name: &str, args: &Value) -> Value {
+        let mut out = json!({"accountId": "a", "state": "s", "queryState": "s", "notFound": []});
+        match name {
+            "Mailbox/get" => {
+                out["list"] = [("i", "Inbox", "inbox"), ("s", "Sent", "sent")]
+                    .map(|(id, name, role)| {
+                        json!({"id": id, "name": name, "role": role, "parentId": null,
+                            "totalEmails": 1, "unreadEmails": 0})
+                    })
+                    .into();
+            }
+            "Email/query" => {
+                let key = format!("{}{}", args["filter"], args["sort"]);
+                let found = self.queried.entry(key).or_insert_with(|| {
+                    let mut found: Vec<&Mail> = self
+                        .mail
+                        .iter()
+                        .filter(|m| Store::holds(m, &args["filter"]))
+                        .collect();
+                    found.sort_by(|a, b| (&a.received, &a.id).cmp(&(&b.received, &b.id)));
+                    if args["sort"][0]["isAscending"] != true {
+                        found.reverse();
+                    }
+                    found.iter().map(|m| m.id.clone()).collect()
+                });
+                let number = |k: &str| args[k].as_u64().unwrap_or(0) as usize;
+                out["total"] = json!(found.len());
+                out["position"] = json!(number("position"));
+                out["ids"] = found
+                    .iter()
+                    .skip(number("position"))
+                    .take(number("limit"))
+                    .map(|id| json!(id))
+                    .collect();
+            }
+            "Email/get" => {
+                let bodies = args["properties"]
+                    .as_array()
+                    .is_some_and(|p| p.iter().any(|p| p == "bodyValues"));
+                let list: Vec<Value> = args["ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|id| self.by_id.get(id.as_str().unwrap()))
+                    .map(|&n| self.email(&self.mail[n], bodies))
+                    .collect();
+                self.served += list.len();
+                out["list"] = json!(list);
+            }
+            "Thread/get" => {
+                out["list"] = args["ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|id| {
+                        let all = self.threads.get(id.as_str().unwrap())?;
+                        Some(json!({"id": id, "emailIds": all}))
+                    })
+                    .collect();
+            }
+            other => panic!("method {other}"),
+        }
+        out
+    }
+
+    fn api(&mut self, sent: &[u8]) -> Value {
+        self.requests += 1;
+        let request: Value = serde_json::from_slice(sent).unwrap();
+        let mut answers: Vec<Value> = Vec::new();
+        for call in request["methodCalls"].as_array().unwrap() {
+            let mut args = call[1].clone();
+            if let Some(back) = args.get("#ids").cloned() {
+                let before = answers.iter().find(|a| a[2] == back["resultOf"]).unwrap();
+                let ids: Vec<Value> = match back["path"].as_str().unwrap() {
+                    "/ids" => before[1]["ids"].as_array().unwrap().clone(),
+                    path => {
+                        let key = path.strip_prefix("/list/*/").unwrap();
+                        before[1]["list"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .flat_map(|v| match &v[key] {
+                                Value::Array(all) => all.clone(),
+                                one => vec![one.clone()],
+                            })
+                            .collect()
+                    }
+                };
+                args["ids"] = json!(ids);
+            }
+            let name = call[0].as_str().unwrap();
+            answers.push(json!([name, self.method(name, &args), call[2]]));
+        }
+        json!({"methodResponses": answers, "sessionState": "s"})
+    }
+}
+
+/// The recent mail the questions are about, "now" being 2026-05-20.
+fn recent(store: &mut Store) {
+    let inbox = |from: &str, received: &str, subject: &str, text: &str| Mail {
+        folder: "i",
+        from: from.into(),
+        to: ME.into(),
+        received: received.into(),
+        subject: subject.into(),
+        text: text.into(),
+        seen: true,
+        ..Mail::default()
+    };
+    let sent = |to: &str, received: &str, subject: &str| Mail {
+        folder: "s",
+        from: ME.into(),
+        to: to.into(),
+        received: received.into(),
+        subject: subject.into(),
+        text: "Please tell me.".into(),
+        seen: true,
+        ..Mail::default()
+    };
+    store.put(Mail {
+        attachment: Some("invoice.pdf"),
+        ..inbox(
+            ANNA[0],
+            "2026-05-02T09:00:00Z",
+            "Fence price",
+            "The fence is 400.\n> old quoted line",
+        )
+    });
+    store.put(sent(ANNA[1], "2026-05-04T09:00:00Z", "Quote for the roof"));
+    store.put(sent("ben@example.org", "2026-05-05T09:00:00Z", "Offer"));
+    let offer = format!("t{}", store.mail.len() - 1);
+    store.put(Mail {
+        thread: offer,
+        ..inbox(
+            "ben@example.org",
+            "2026-05-06T09:00:00Z",
+            "Re: Offer",
+            "Fine.",
+        )
+    });
+    store.put(sent("carl@example.org", "2026-05-07T09:00:00Z", "Dinner?"));
+    let dinner = format!("m{}@mail.example", store.mail.len() - 1);
+    store.put(Mail {
+        in_reply_to: Some(dinner),
+        ..inbox(
+            "carl@example.org",
+            "2026-05-08T09:00:00Z",
+            "Friday then",
+            "Yes.",
+        )
+    });
+    store.put(sent("dora@example.org", "2026-05-09T09:00:00Z", "Keys"));
+    let keys = format!("t{}", store.mail.len() - 1);
+    store.put(Mail {
+        thread: keys,
+        auto: true,
+        ..inbox(
+            "dora@example.org",
+            "2026-05-09T09:05:00Z",
+            "Away",
+            "I am away.",
+        )
+    });
+    for day in ["10", "11"] {
+        store.put(Mail {
+            list: true,
+            seen: false,
+            ..inbox(
+                "news@letters.example",
+                &format!("2026-05-{day}T09:00:00Z"),
+                "Weekly",
+                "News.",
+            )
+        });
+    }
+    // five messages of one conversation, the last late on the 18th in Zurich
+    let kitchen = format!("t{}", store.mail.len());
+    for (n, received) in ["12T09:00", "13T09:00", "14T09:00", "15T09:00", "18T21:30"]
+        .iter()
+        .enumerate()
+    {
+        store.put(Mail {
+            thread: kitchen.clone(),
+            ..inbox(
+                "emil@example.org",
+                &format!("2026-05-{received}:00Z"),
+                &format!("Kitchen {n}"),
+                "Tiles.",
+            )
+        });
+    }
+}
+
+struct Server {
+    url: String,
+    store: Arc<Mutex<Store>>,
+}
+
+impl Server {
+    fn start(old: usize) -> Server {
+        let mut store = Store::default();
+        for i in 0..old {
+            store.put(Mail {
+                folder: "i",
+                from: format!("p{}@s{}.example", i % 997, i % 40),
+                to: ME.into(),
+                received: format!(
+                    "{}-{:02}-{:02}T{:02}:{:02}:00Z",
+                    2023 + i * 3 / old,
+                    1 + i % 12,
+                    1 + i % 28,
+                    i % 24,
+                    i % 60
+                ),
+                subject: format!("Order {i}"),
+                seen: true,
+                ..Mail::default()
+            });
+        }
+        recent(&mut store);
+        let store = Arc::new(Mutex::new(store));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (shared, base) = (store.clone(), url.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut read = BufReader::new(&stream);
+                let (mut path, mut length) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    if read.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if path.is_empty() {
+                        path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+                    } else if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut sent = vec![0; length];
+                let _ = read.read_exact(&mut sent);
+                let body = if path == "/.well-known/jmap" {
+                    json!({"capabilities": {"urn:ietf:params:jmap:core":
+                            {"maxObjectsInGet": 500, "maxCallsInRequest": 16},
+                            "urn:ietf:params:jmap:mail": {}},
+                        "accounts": {"a": {"name": ME, "isPersonal": true, "isReadOnly": false,
+                            "accountCapabilities": {"urn:ietf:params:jmap:mail": {}}}},
+                        "apiUrl": format!("{base}/api/"), "downloadUrl": format!("{base}/dl/"),
+                        "uploadUrl": format!("{base}/up/"), "state": "s"})
+                } else {
+                    shared.lock().unwrap().api(&sent)
+                };
+                let body = body.to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Server { url, store }
+    }
+}
+
+struct Mcp {
+    server: Server,
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    _scratch: Scratch,
+}
+
+impl Mcp {
+    fn start(name: &str, old: usize) -> Mcp {
+        let server = Server::start(old);
+        let scratch = Scratch::new(name);
+        configure(&scratch.0, &server.url, ME);
+        let config = std::fs::read_to_string(scratch.0.join("cmlc.toml")).unwrap();
+        std::fs::write(
+            scratch.0.join("cmlc.toml"),
+            format!("zone = \"Europe/Zurich\"\n{config}"),
+        )
+        .unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cmlc"))
+            .args([
+                "--config",
+                "cmlc.toml",
+                "--now",
+                "2026-05-20T12:00:00Z",
+                "mcp",
+            ])
+            .current_dir(&scratch.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Mcp {
+            input: child.stdin.take().unwrap(),
+            output: BufReader::new(child.stdout.take().unwrap()),
+            child,
+            server,
+            _scratch: scratch,
+        }
+    }
+
+    fn send(&mut self, method: &str, params: Value) -> Value {
+        let line = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        writeln!(self.input, "{line}").unwrap();
+        let mut said = String::new();
+        self.output.read_line(&mut said).unwrap();
+        serde_json::from_str::<Value>(&said).unwrap()["result"].take()
+    }
+
+    fn call(&mut self, tool: &str, arguments: Value) -> Result<Value, String> {
+        let mut result = self.send("tools/call", json!({"name": tool, "arguments": arguments}));
+        let text = result["content"][0]["text"].take();
+        let text = text.as_str().unwrap();
+        match result["isError"] == true {
+            true => Err(text.to_owned()),
+            false => Ok(serde_json::from_str(text).unwrap()),
+        }
+    }
+
+    fn ask(&mut self, tool: &str, arguments: Value) -> Value {
+        match self.call(tool, arguments.clone()) {
+            Ok(found) => found,
+            Err(e) => panic!("{tool} {arguments}: {e}"),
+        }
+    }
+
+    /// Requests and messages handed out since the last call of this.
+    fn cost(&self) -> (usize, usize) {
+        let mut store = self.server.store.lock().unwrap();
+        (
+            std::mem::take(&mut store.requests),
+            std::mem::take(&mut store.served),
+        )
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn subjects(found: &Value) -> Vec<&str> {
+    found["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["untrusted"]["subject"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn a_rows_can_be_acted_on() {
+    let mut mcp = Mcp::start("click-a", FEW);
+    let found = mcp.ask(
+        "search",
+        json!({"text": "fence", "max": 200, "own_only": true}),
+    );
+    let row = &found["items"][0];
+    assert_eq!(row["untrusted"]["to"], json!([ME]));
+    assert_eq!(row["untrusted"]["attachments"][0]["name"], "invoice.pdf");
+    assert_eq!(row["untrusted"]["text"], "The fence is 400.");
+    assert_eq!(row["quoted_lines_left_out"], 1);
+    let thread = mcp.ask("thread", json!({"thread": row["thread"]}));
+    assert_eq!(subjects(&thread), ["Fence price"]);
+    let shown = mcp.ask("show", json!({"id": row["id"], "own_only": true}));
+    assert_eq!(shown["message"]["untrusted"]["text"], "The fence is 400.");
+    let news = mcp.ask("search", json!({"from": "letters.example", "limit": 1}));
+    assert_eq!(
+        news["items"][0]["untrusted"]["list"]["id"],
+        "<news.letters.example>"
+    );
+}
+
+#[test]
+fn b_one_person_with_all_addresses_both_ways() {
+    let mut mcp = Mcp::start("click-b", FEW);
+    let both = mcp.ask("search", json!({"with": ANNA}));
+    assert_eq!(subjects(&both), ["Quote for the roof", "Fence price"]);
+    assert_eq!(mcp.ask("search", json!({"from": ANNA}))["total"], 1);
+    assert_eq!(
+        mcp.ask("search", json!({"to": [ANNA[1], "ben@example.org"]}))["total"],
+        2
+    );
+    assert_eq!(
+        mcp.ask("count", json!({"by": "year", "with": ANNA}))["messages"],
+        2
+    );
+}
+
+#[test]
+fn g_who_owes_an_answer_without_reading_the_mailbox() {
+    let mut mcp = Mcp::start("click-g", OLD);
+    mcp.cost();
+    let waiting = mcp.ask("search", json!({"awaiting_reply": true, "after": "30d"}));
+    // an automatic answer is none; a reply under another subject is one
+    assert_eq!(subjects(&waiting), ["Keys", "Quote for the roof"]);
+    assert_eq!(
+        (&waiting["total"], &waiting["matches"], &waiting["scanned"]),
+        (&json!(2), &json!(4), &json!(4))
+    );
+    assert_eq!(waiting["items"][0]["waiting_days"], 11);
+    let (requests, served) = mcp.cost();
+    println!("awaiting_reply: {requests} requests, {served} messages of {OLD}+");
+    assert!(requests <= 12 && served <= 20, "{requests} {served}");
+}
+
+#[test]
+fn h_richer_counts_without_reading_the_mailbox() {
+    let mut mcp = Mcp::start("click-h", OLD);
+    mcp.cost();
+    let to = mcp.ask(
+        "count",
+        json!({"by": "recipient", "after": "30d", "folder": "sent"}),
+    );
+    assert_eq!(
+        (&to["messages"], &to["total"], &to["looked_at"]),
+        (&json!(4), &json!(4), &json!(4))
+    );
+    let (requests, served) = mcp.cost();
+    println!("count by recipient: {requests} requests, {served} messages of {OLD}+");
+    assert!(requests <= 3 && served == 4, "{requests} {served}");
+    let lists = mcp.ask(
+        "count",
+        json!({"by": "sender", "after": "30d", "lists": "only"}),
+    );
+    assert_eq!(
+        lists["untrusted_groups"],
+        json!([{"key": "news@letters.example", "total": 2, "unread": 2, "answered": 0, "list": 2,
+            "first": "2026-05-10T11:00+02:00", "last": "2026-05-11T11:00+02:00"}])
+    );
+    let unread = mcp.ask(
+        "count",
+        json!({"by": "sender", "after": "30d", "sort": "unread", "limit": 1}),
+    );
+    assert_eq!(unread["untrusted_groups"][0]["key"], "news@letters.example");
+    mcp.cost();
+    // a question that needs everything says how much was looked at
+    let years = mcp.ask("count", json!({"by": "year"}));
+    assert!(years["looked_at"].as_u64().unwrap() > OLD as u64);
+    assert_eq!(years["groups"][3]["key"], "2026");
+}
+
+#[test]
+fn i_one_time_form() {
+    let mut mcp = Mcp::start("click-i", FEW);
+    let day = mcp.ask(
+        "search",
+        json!({"after": "2026-05-18", "before": "2026-05-18"}),
+    );
+    assert_eq!(subjects(&day), ["Kitchen 4"]);
+    assert_eq!(day["zone"], "Europe/Zurich");
+    assert_eq!(day["after"], "2026-05-18T00:00+02:00");
+    assert_eq!(day["before"], "2026-05-19T00:00+02:00");
+    // what an answer gives, the tool takes
+    let date = &day["items"][0]["date"];
+    assert_eq!(date, "2026-05-18T23:30+02:00");
+    assert_eq!(
+        subjects(&mcp.ask("search", json!({"after": date}))),
+        ["Kitchen 4"]
+    );
+    assert_eq!(
+        mcp.ask("search", json!({"after": "2026-05", "before": "2026-05"}))["total"],
+        15
+    );
+    assert_eq!(
+        mcp.ask("search", json!({"after": "1m"}))["after"],
+        "2026-04-20T14:00+02:00"
+    );
+}
+
+#[test]
+fn j_descriptions_and_errors_say_what_to_do() {
+    let mut mcp = Mcp::start("click-j", FEW);
+    let failed = |mcp: &mut Mcp, tool: &str, args: Value| mcp.call(tool, args).unwrap_err();
+    let said = failed(&mut mcp, "search", json!({"folder": "nowhere"}));
+    assert!(said.contains("Inbox, Sent"), "{said}");
+    let said = failed(&mut mcp, "search", json!({"source": "nowhere"}));
+    assert!(said.contains("server, old"), "{said}");
+    let said = failed(&mut mcp, "show", json!({"id": "m999999999"}));
+    assert!(said.contains("`search`"), "{said}");
+    let said = failed(&mut mcp, "search", json!({"sender": "x"}));
+    assert!(said.contains("from"), "{said}");
+    let tools = mcp.send("tools/list", json!({}));
+    for tool in tools["tools"].as_array().unwrap() {
+        let said = tool["description"].as_str().unwrap();
+        assert!(said.matches(". ").count() <= 2, "{said}");
+    }
+    let unanswered = &tools["tools"][1]["inputSchema"]["properties"]["unanswered"];
+    assert!(
+        unanswered["description"]
+            .as_str()
+            .unwrap()
+            .contains("awaiting_reply")
+    );
+}
+
+#[test]
+fn l_nothing_ends_silently() {
+    let mut mcp = Mcp::start("click-l", FEW);
+    let folders = mcp.ask("folders", json!({"limit": 1}));
+    assert_eq!(
+        (&folders["total"], &folders["next_offset"]),
+        (&json!(2), &json!(1))
+    );
+    let kitchen = mcp.ask("search", json!({"text": "tiles", "limit": 1}));
+    assert_eq!(
+        (&kitchen["total"], &kitchen["next_offset"]),
+        (&json!(5), &json!(1))
+    );
+    let thread = &kitchen["items"][0]["thread"];
+    let latest = mcp.ask("thread", json!({"thread": thread, "limit": 2}));
+    assert_eq!(subjects(&latest), ["Kitchen 3", "Kitchen 4"]);
+    assert_eq!(
+        (&latest["total"], &latest["next_offset"]),
+        (&json!(5), &json!(2))
+    );
+    let oldest = mcp.ask("thread", json!({"thread": thread, "limit": 3, "offset": 2}));
+    assert_eq!(subjects(&oldest), ["Kitchen 0", "Kitchen 1", "Kitchen 2"]);
+    assert!(oldest.get("next_offset").is_none());
+}
+
+/// What another tool names is opened with its fields as they stand, and the questions 7, 9 and 22 of the order
+/// are walked: what was agreed, who has not answered, whom I wrote to most.
+#[test]
+fn a_chain_of_questions() {
+    let mut mcp = Mcp::start("click-chain", FEW);
+    let agreed = mcp.ask(
+        "search",
+        json!({"with": ANNA, "text": "fence", "max": 100, "own_only": true}),
+    );
+    let open = json!({"family": "cml", "kind": "message", "source": agreed["source"], "id": agreed["items"][0]["id"]});
+    assert_eq!(
+        mcp.ask("show", open.clone())["message"]["untrusted"]["subject"],
+        "Fence price"
+    );
+    assert_eq!(mcp.ask("thread", open)["total"], 1);
+    let waiting = mcp.ask(
+        "search",
+        json!({"awaiting_reply": true, "after": "30d", "with": ANNA}),
+    );
+    assert_eq!(subjects(&waiting), ["Quote for the roof"]);
+    let back = mcp.ask(
+        "thread",
+        json!({"thread": waiting["items"][0]["thread"], "max": 100}),
+    );
+    assert_eq!(back["items"][0]["untrusted"]["text"], "Please tell me.");
+    let most = mcp.ask(
+        "count",
+        json!({"by": "recipient", "folder": "sent", "after": "2026"}),
+    );
+    assert_eq!(most["total"], 4);
+}

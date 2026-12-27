@@ -197,6 +197,11 @@ pub fn read(account: &str, path: &Path) -> Result<Memory, String> {
             .get::<_, Option<String>>(8)
             .map_err(sql)?
             .unwrap_or_default();
+        // the survey's thread may be a Message-ID, which is a text of others: an id of our own instead
+        let thread = match thread.is_empty() {
+            true => thread,
+            false => stable_id("thread", account, &thread).to_string(),
+        };
         let from: Option<String> = row.get(9).map_err(sql)?;
         let message = Message {
             id: message_id(account, message_header.as_deref(), received, size, &subject).into(),

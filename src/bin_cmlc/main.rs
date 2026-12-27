@@ -40,19 +40,22 @@ struct Filters {
     /// Whole words in subject, addresses or body.
     #[arg(long)]
     text: Option<String>,
-    /// Whole words of the sender's address or name, or a whole domain.
+    /// Whole words of the sender's address or name, or a whole domain; repeat for any of several.
     #[arg(long)]
-    from: Option<String>,
+    from: Vec<String>,
     /// The same for To, Cc and Bcc.
     #[arg(long)]
-    to: Option<String>,
+    to: Vec<String>,
+    /// Mail with this person, both ways (From, To, Cc or Bcc); repeatable.
+    #[arg(long)]
+    with: Vec<String>,
     /// A role (inbox, sent, ...) or a path.
     #[arg(long)]
     folder: Option<String>,
     /// Since a day (2026-05-01), an instant, or a span back (30d, 8w, 12m).
     #[arg(long)]
     after: Option<String>,
-    /// Before; the same forms.
+    /// Up to and including a day, or before an instant or a span back.
     #[arg(long)]
     before: Option<String>,
     #[arg(long)]
@@ -61,7 +64,10 @@ struct Filters {
     unanswered: bool,
     #[arg(long)]
     attachment: bool,
-    /// Without mailing list mail.
+    /// Mailing list mail: `only` or `without`.
+    #[arg(long)]
+    lists: Option<String>,
+    /// The same as `--lists without`.
     #[arg(long)]
     no_lists: bool,
     /// Also junk and trash with their subfolders.
@@ -81,10 +87,26 @@ struct PageArgs {
     since: Option<String>,
 }
 
+/// The other fields of an `open` object that another tool gave.
+#[derive(clap::Args, Default)]
+struct Open {
+    /// `cml`.
+    #[arg(long)]
+    family: Option<String>,
+    /// `message`.
+    #[arg(long)]
+    kind: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// The folders with their counts.
-    Folders,
+    Folders {
+        #[arg(long)]
+        limit: Option<u64>,
+        #[arg(long)]
+        offset: Option<u64>,
+    },
     /// Messages, newest first.
     Search {
         #[command(flatten)]
@@ -94,6 +116,18 @@ enum Command {
         /// With the first words of each.
         #[arg(long)]
         preview: bool,
+        /// Your mail that no recipient has answered.
+        #[arg(long)]
+        awaiting_reply: bool,
+        /// With up to this many characters of each text.
+        #[arg(long)]
+        max: Option<u64>,
+        /// Texts without quoted and forwarded lines.
+        #[arg(long)]
+        own_only: bool,
+        /// With `--awaiting-reply`: go on with older mail (`next_scan_from` of the last answer).
+        #[arg(long)]
+        scan_from: Option<u64>,
     },
     /// Messages from others that ask something, with the questions.
     Questions {
@@ -105,10 +139,13 @@ enum Command {
         #[arg(long)]
         scan_from: Option<u64>,
     },
-    /// Counts by sender, domain, folder or month.
+    /// Counts by sender, domain, recipient, folder, month or year.
     Count {
         #[arg(long)]
         by: String,
+        /// `total`, `unread` or `last`, largest or latest first.
+        #[arg(long)]
+        sort: Option<String>,
         #[command(flatten)]
         filters: Filters,
         #[command(flatten)]
@@ -123,13 +160,33 @@ enum Command {
         /// The most characters of text.
         #[arg(long)]
         max: Option<u64>,
+        /// Without quoted and forwarded lines.
+        #[arg(long)]
+        own_only: bool,
+        #[command(flatten)]
+        open: Open,
     },
     /// The thread of a message, oldest first.
     Thread {
-        id: String,
+        /// Of a message of the thread.
+        id: Option<String>,
+        /// Or the `thread` of a row.
+        #[arg(long)]
+        thread: Option<String>,
         /// With up to this many characters of each text.
         #[arg(long)]
         max: Option<u64>,
+        /// Texts without quoted and forwarded lines.
+        #[arg(long)]
+        own_only: bool,
+        /// How many messages, the latest first to be taken.
+        #[arg(long)]
+        limit: Option<u64>,
+        /// How many of the latest to pass over.
+        #[arg(long)]
+        offset: Option<u64>,
+        #[command(flatten)]
+        open: Open,
     },
     /// The same as MCP tools on standard input and output.
     Mcp,
@@ -149,8 +206,12 @@ fn as_call(command: &Command) -> (&'static str, Value) {
     };
     let filters = |f: &Filters, p: &PageArgs, put: &mut dyn FnMut(&str, Value)| {
         put("text", json!(f.text));
-        put("from", json!(f.from));
-        put("to", json!(f.to));
+        for (key, people) in [("from", &f.from), ("to", &f.to), ("with", &f.with)] {
+            if !people.is_empty() {
+                put(key, json!(people));
+            }
+        }
+        put("lists", json!(f.lists));
         put("folder", json!(f.folder));
         put("after", json!(f.after));
         put("before", json!(f.before));
@@ -164,14 +225,26 @@ fn as_call(command: &Command) -> (&'static str, Value) {
         put("since", json!(p.since));
     };
     let name = match command {
-        Command::Folders => "folders",
+        Command::Folders { limit, offset } => {
+            put("limit", json!(limit));
+            put("offset", json!(offset));
+            "folders"
+        }
         Command::Search {
             filters: f,
             page,
             preview,
+            awaiting_reply,
+            max,
+            own_only,
+            scan_from,
         } => {
             filters(f, page, &mut put);
             put("preview", json!(preview));
+            put("awaiting_reply", json!(awaiting_reply));
+            put("max", json!(max));
+            put("own_only", json!(own_only));
+            put("scan_from", json!(scan_from));
             "search"
         }
         Command::Questions {
@@ -185,22 +258,47 @@ fn as_call(command: &Command) -> (&'static str, Value) {
         }
         Command::Count {
             by,
+            sort,
             filters: f,
             page,
         } => {
             filters(f, page, &mut put);
             put("by", json!(by));
+            put("sort", json!(sort));
             "count"
         }
-        Command::Show { id, offset, max } => {
+        Command::Show {
+            id,
+            offset,
+            max,
+            own_only,
+            open,
+        } => {
             put("id", json!(id));
             put("offset", json!(offset));
             put("max", json!(max));
+            put("own_only", json!(own_only));
+            put("family", json!(open.family));
+            put("kind", json!(open.kind));
             "show"
         }
-        Command::Thread { id, max } => {
+        Command::Thread {
+            id,
+            thread,
+            max,
+            own_only,
+            limit,
+            offset,
+            open,
+        } => {
             put("id", json!(id));
+            put("thread", json!(thread));
             put("max", json!(max));
+            put("own_only", json!(own_only));
+            put("limit", json!(limit));
+            put("offset", json!(offset));
+            put("family", json!(open.family));
+            put("kind", json!(open.kind));
             "thread"
         }
         // Not questions: `run` has dealt with them before this.
@@ -226,7 +324,9 @@ fn run(cli: Cli) -> Result<(), String> {
     }
     let zone = config.zone()?;
     let now = match &cli.now {
-        Some(n) => Some(answer::instant(n, None, &zone).ok_or("--now takes a day or an instant")?),
+        Some(n) => {
+            Some(answer::instant(n, None, &zone, false).ok_or("--now takes a day or an instant")?)
+        }
         None => None,
     };
     let mut mail = Mail::new(config.source, now, zone, chosen);

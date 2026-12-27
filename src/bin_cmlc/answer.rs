@@ -18,6 +18,8 @@ const SCANNED: usize = 5000;
 const NUMBER_LIMIT: u64 = u32::MAX as u64;
 /// The most entries of a list of one message (recipients, senders, attachments) shown.
 const SHOWN: usize = 20;
+/// The most addresses or domains one argument takes.
+pub const PEOPLE: usize = 100;
 
 fn zoned(t: Instant, zone: &TimeZone) -> jiff::ZonedDateTime {
     jiff::Timestamp::from_millisecond(t.unix_ms())
@@ -25,32 +27,55 @@ fn zoned(t: Instant, zone: &TimeZone) -> jiff::ZonedDateTime {
         .to_zoned_datetime(zone.clone())
 }
 
-/// A day (`2026-05-01`, its beginning in the zone), an instant, or with `now` a span back (`30d`, `8w`,
-/// `12m`, `2y`) of days of the zone.
-pub fn instant(text: &str, now: Option<Instant>, zone: &TimeZone) -> Option<Instant> {
+/// An instant (RFC 3339, also to the minute and with the RFC 9557 zone in brackets); a day, month or year of the
+/// zone (`2026-05-01`, `2026-05`, `2026`); or with `now` a span back (`30d`, `8w`, `12m`, `2y`; months and years
+/// by the calendar). Of a day, month or year the beginning, or with `end` the beginning of the next one: as an
+/// exclusive bound that includes it.
+pub fn instant(text: &str, now: Option<Instant>, zone: &TimeZone, end: bool) -> Option<Instant> {
+    let from_ms = |ms: i64| Instant::from_unix_ms(ms).ok();
     if let Ok(t) = Instant::parse(text) {
         return Some(t);
     }
-    let ms = |z: jiff::ZonedDateTime| Instant::from_unix_ms(z.timestamp().as_millisecond()).ok();
-    if text.len() == 10 {
-        let day: jiff::civil::Date = text.parse().ok()?;
-        return ms(day
-            .to_datetime(jiff::civil::Time::midnight())
-            .to_zoned_datetime(zone.clone())
-            .ok()?);
+    if text.contains('T') {
+        let t: jiff::Timestamp = text.parse().ok()?;
+        return from_ms(t.as_millisecond());
     }
-    let (number, unit) = text.split_at_checked(text.len().checked_sub(1)?)?;
-    let days = match unit {
-        "d" => 1,
-        "w" => 7,
-        "m" => 30,
-        "y" => 365,
+    if let Some(unit) = text.chars().last().filter(char::is_ascii_alphabetic) {
+        let number: i64 = text[..text.len() - 1]
+            .parse()
+            .ok()
+            .filter(|n| (0..=36_500).contains(n))?;
+        let span = match unit {
+            'd' => jiff::Span::new().try_days(number),
+            'w' => jiff::Span::new().try_weeks(number),
+            'm' => jiff::Span::new().try_months(number),
+            'y' => jiff::Span::new().try_years(number),
+            _ => return None,
+        }
+        .ok()?;
+        return from_ms(
+            zoned(now?, zone)
+                .checked_sub(span)
+                .ok()?
+                .timestamp()
+                .as_millisecond(),
+        );
+    }
+    let (first, step) = match text.len() {
+        10 => (text.to_owned(), jiff::Span::new().days(1)),
+        7 => (format!("{text}-01"), jiff::Span::new().months(1)),
+        4 => (format!("{text}-01-01"), jiff::Span::new().years(1)),
         _ => return None,
     };
-    let span: i64 = number.parse().ok().filter(|n| (0..=36_500).contains(n))?;
-    ms(zoned(now?, zone)
-        .checked_sub(jiff::Span::new().days(span * days))
-        .ok()?)
+    let mut day: jiff::civil::Date = first.parse().ok()?;
+    if end {
+        day = day.checked_add(step).ok()?;
+    }
+    let at = day
+        .to_datetime(jiff::civil::Time::midnight())
+        .to_zoned_datetime(zone.clone())
+        .ok()?;
+    from_ms(at.timestamp().as_millisecond())
 }
 
 /// One line in which control, direction and line separator characters are written as `\uXXXX`: a
@@ -91,6 +116,17 @@ impl Args<'_> {
     pub fn flag(&self, key: &str) -> bool {
         self.0[key] == true
     }
+    /// The people an argument names: one address or domain, or a list of them.
+    pub fn people(&self, key: &str) -> Vec<String> {
+        match &self.0[key] {
+            Value::String(one) => vec![one.clone()],
+            Value::Array(all) => all
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 pub struct Mail {
@@ -121,14 +157,9 @@ fn who(c: &Correspondent) -> String {
     }
 }
 
-/// A time of receipt to the minute, in the zone.
+/// A time to the minute with the offset, in the zone.
 fn minute(t: Instant, zone: &TimeZone) -> String {
-    let z = zoned(t, zone);
-    let shown = z.strftime("%Y-%m-%dT%H:%M%:z").to_string();
-    match shown.strip_suffix("+00:00") {
-        Some(utc) => format!("{utc}Z"),
-        None => shown,
-    }
+    zoned(t, zone).strftime("%Y-%m-%dT%H:%M%:z").to_string()
 }
 
 /// The folder paths a message is in.
@@ -166,9 +197,73 @@ fn row(hit: &Hit, folders: &[FolderInfo], zone: &TimeZone) -> Value {
     if m.from.len() > 1 {
         row["more_from"] = json!(m.from.len() - 1);
     }
+    if !hit.thread.is_empty() {
+        row["thread"] = json!(hit.thread);
+    }
     row["untrusted"] = json!({"from": m.from.first().map(who), "subject": cut(&m.subject, 160),
         "folder": folders_of(hit, folders)});
+    if !m.to.is_empty() {
+        row["untrusted"]["to"] = json!(m.to.iter().take(SHOWN).map(who).collect::<Vec<_>>());
+        if m.to.len() > SHOWN {
+            row["more_to"] = json!(m.to.len() - SHOWN);
+        }
+    }
+    if !m.attachments.is_empty() {
+        row["untrusted"]["attachments"] = json!(
+            m.attachments
+                .iter()
+                .take(SHOWN)
+                .map(|x| json!({"name": x.name.as_deref().map(|n| cut(n, 200)),
+                    "type": cut(&x.media_type, 100), "size": x.size}))
+                .collect::<Vec<_>>()
+        );
+        if m.attachments.len() > SHOWN {
+            row["more_attachments"] = json!(m.attachments.len() - SHOWN);
+        }
+    }
+    if let Some(list) = &m.list {
+        row["untrusted"]["list"] = match &list.list_id {
+            Some(id) => json!({"id": cut(id, 200)}),
+            None => json!({}),
+        };
+    }
     row
+}
+
+/// The text of a message in a row of a list, cut at `max` characters.
+fn add_text(row: &mut Value, text: &Text, max: usize, own_only: bool) {
+    let shown = match own_only {
+        true => {
+            let (own, quoted) = own_text(&text.text);
+            if quoted > 0 {
+                row["quoted_lines_left_out"] = json!(quoted);
+            }
+            own
+        }
+        false => text.text.clone(),
+    };
+    let length = shown.chars().count();
+    row["untrusted"]["text"] = json!(cut(&shown, max));
+    if text.cut || length > max {
+        row["text_cut"] = json!(true);
+        row["text_length"] = json!(length);
+    }
+    if text.garbled {
+        row["text_garbled"] = json!(true);
+    }
+    if text.partly {
+        row["text_partly"] = json!(true);
+    }
+    if !text.hidden.is_empty() {
+        row["hidden_text"] = json!(true);
+    }
+}
+
+/// `max` and `own_only` of a list: asking for the writer's own lines asks for the text.
+fn text_wanted(a: Args) -> Result<(usize, bool), String> {
+    let own_only = a.flag("own_only");
+    let max = a.number("max", if own_only { 4000 } else { 0 })?.min(4000);
+    Ok((max, own_only))
 }
 
 /// What `questions_in` found in one text.
@@ -187,43 +282,66 @@ fn is_separator(line: &str, next: Option<&str>) -> bool {
         || (line.starts_with("________") && next.is_some_and(|n| n.starts_with("From:")))
 }
 
-/// The sentences that end with a question mark, in the writer's own lines: quoted lines, the line that
-/// introduces them, forwarded messages and the signature are left out. No model: a question without the
-/// mark is not found.
-pub fn questions_in(text: &str) -> Asked {
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+/// Each line of a text, `None` where it quotes another message, and how many such lines with something on them
+/// there are. With `signature_ends` nothing from the signature on is kept.
+fn unquoted(text: &str, signature_ends: bool) -> (Vec<Option<&str>>, usize) {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
     // the next line with something on it, found once for all: searched each time it costs the square
     let mut following = vec![None; lines.len()];
     let mut full = None;
     for (i, line) in lines.iter().copied().enumerate().rev() {
         following[i] = full;
         if !line.is_empty() {
-            full = Some(line);
+            full = Some(line.trim());
         }
     }
-    let next_full = |i: usize| following[i];
-    let mut asked = Asked::default();
-    let mut own = String::new();
+    let mut own = Vec::new();
+    let mut quoted = 0;
     for (i, line) in lines.iter().copied().enumerate() {
-        if is_separator(line, next_full(i)) {
-            asked.quoted += lines[i..].iter().filter(|l| !l.is_empty()).count();
+        let bare = line.trim();
+        if is_separator(bare, following[i]) {
+            quoted += lines[i..].iter().filter(|l| !l.trim().is_empty()).count();
             break;
         }
-        if line == "--" {
+        if signature_ends && bare == "--" {
             break;
         }
-        if line.starts_with('>')
-            || (line.ends_with("wrote:") && next_full(i).is_some_and(|n| n.starts_with('>')))
+        if bare.starts_with('>')
+            || (bare.ends_with("wrote:") && following[i].is_some_and(|n| n.starts_with('>')))
         {
-            asked.quoted += 1;
-            own.push('\u{2029}');
+            quoted += 1;
+            own.push(None);
             continue;
         }
-        if line.is_empty() {
-            own.push('\u{2029}');
-        } else {
-            own.push_str(line);
-            own.push(' ');
+        own.push(Some(line));
+    }
+    (own, quoted)
+}
+
+/// A text without quoted and forwarded lines, and how many were left out.
+pub fn own_text(text: &str) -> (String, usize) {
+    let (lines, quoted) = unquoted(text, false);
+    let own = lines.into_iter().flatten().collect::<Vec<_>>().join("\n");
+    (own.trim().to_owned(), quoted)
+}
+
+/// The sentences that end with a question mark, in the writer's own lines: quoted lines, the line that
+/// introduces them, forwarded messages and the signature are left out. No model: a question without the
+/// mark is not found.
+pub fn questions_in(text: &str) -> Asked {
+    let (lines, quoted) = unquoted(text, true);
+    let mut asked = Asked {
+        quoted,
+        ..Asked::default()
+    };
+    let mut own = String::new();
+    for line in lines {
+        match line.map(str::trim) {
+            Some(line) if !line.is_empty() => {
+                own.push_str(line);
+                own.push(' ');
+            }
+            _ => own.push('\u{2029}'),
         }
     }
     let closes = |c: char| {
@@ -308,14 +426,15 @@ pub fn questions_in(text: &str) -> Asked {
 fn describe(answer: &mut Value, q: &Query, headers_only: bool, zone: &TimeZone) {
     for (key, at) in [("after", q.after), ("before", q.before)] {
         if let Some(at) = at {
-            answer[key] = json!(zoned(at, zone).to_string());
+            answer[key] = json!(minute(at, zone));
         }
     }
     if !q.everywhere && q.folder.is_none() {
         answer["left_out"] =
             json!("junk and trash with their subfolders (everywhere takes them in)");
     }
-    if q.text.is_some() || q.from.is_some() || q.to.is_some() {
+    let people = !(q.from.is_empty() && q.to.is_empty() && q.with.is_empty());
+    if q.text.is_some() || people {
         answer["matched"] = json!("whole words");
         if !headers_only {
             answer["note"] =
@@ -337,6 +456,94 @@ fn tell_state(answer: &mut Value, a: Args, state: &str, changed: bool, undated: 
     if undated > 0 {
         answer["undated_left_out"] = json!(undated);
     }
+}
+
+/// The matches from the `from`th on, at most [`SCANNED`] of them, and what of them is to be looked into.
+struct Scan {
+    hits: Vec<Hit>,
+    from: usize,
+    at: usize,
+    total: usize,
+    state: String,
+    changed: bool,
+    undated: usize,
+    looked_at: usize,
+}
+
+impl Scan {
+    fn read(
+        store: &mut dyn MailStore,
+        query: &Query,
+        from: usize,
+        wanted: impl Fn(&Hit) -> bool,
+    ) -> Result<Scan, Error> {
+        let mut s = Scan {
+            hits: Vec::new(),
+            from,
+            at: from,
+            total: 0,
+            state: String::new(),
+            changed: false,
+            undated: 0,
+            looked_at: 0,
+        };
+        while s.at - from < SCANNED {
+            let found = store.search(query, s.at, SCANNED - (s.at - from))?;
+            s.total = found.total;
+            s.undated = found.undated;
+            s.looked_at = s.looked_at.max(found.looked_at);
+            s.changed |= found.changed || (!s.state.is_empty() && s.state != found.state);
+            if s.state.is_empty() {
+                s.state = found.state;
+            }
+            if found.items.is_empty() {
+                break;
+            }
+            s.at += found.items.len();
+            s.hits.extend(found.items.into_iter().filter(|h| wanted(h)));
+            // no further request only to hear that there is nothing more
+            if s.at >= s.total {
+                break;
+            }
+        }
+        Ok(s)
+    }
+
+    /// Says how far the matches were read, and how to go on.
+    fn tell(&self, answer: &mut Value, a: Args) {
+        tell_state(answer, a, &self.state, self.changed, self.undated);
+        answer["matches"] = json!(self.total);
+        answer["scan_from"] = json!(self.from);
+        answer["scanned"] = json!(self.at - self.from);
+        if self.looked_at > 0 {
+            answer["looked_at"] = json!(self.looked_at);
+        }
+        if self.from.min(self.total) > 0 {
+            answer["not_scanned_before"] = json!(self.from.min(self.total));
+        }
+        if self.total > self.at {
+            answer["not_scanned_after"] = json!(self.total - self.at);
+            answer["next_scan_from"] = json!(self.at);
+        }
+    }
+}
+
+/// The folders of these roles.
+fn with_role(folders: &[FolderInfo], roles: &[FolderRole]) -> Vec<FolderInfo> {
+    folders
+        .iter()
+        .filter(|f| {
+            let role = f.folder.role.as_ref().and_then(|r| r.known());
+            role.is_some_and(|r| roles.contains(r))
+        })
+        .cloned()
+        .collect()
+}
+
+fn lies_in(hit: &Hit, folders: &[FolderInfo]) -> bool {
+    folders
+        .iter()
+        .any(|f| hit.message.folders.contains(&f.folder.id))
 }
 
 impl Mail {
@@ -366,23 +573,36 @@ impl Mail {
     }
 
     pub fn query(&self, a: Args) -> Result<Query, String> {
-        let at = |key: &str| match a.text(key) {
-            Some(t) => instant(&t, Some(self.now()), &self.zone)
+        let at = |key: &str| {
+            match a.text(key) {
+            Some(t) => instant(&t, Some(self.now()), &self.zone, key == "before")
                 .map(Some)
-                .ok_or_else(|| format!("`{key}` takes a day, an instant or a span such as 30d")),
+                .ok_or_else(|| {
+                    format!("`{key}` takes a day (2026-05-01), an instant (2026-05-01T09:00+02:00) or a span back (30d, 8w, 12m, 2y)")
+                }),
             None => Ok(None),
+        }
+        };
+        let lists = match (a.text("lists").as_deref(), a.flag("no_lists")) {
+            (Some("only"), true) => {
+                return Err("`no_lists` means `lists` = without: give only one of the two".into());
+            }
+            (Some("only"), false) => Some(true),
+            (Some("without"), _) | (None, true) => Some(false),
+            _ => None,
         };
         Ok(Query {
             text: a.text("text"),
-            from: a.text("from"),
-            to: a.text("to"),
+            from: a.people("from"),
+            to: a.people("to"),
+            with: a.people("with"),
             folder: a.text("folder"),
             after: at("after")?,
             before: at("before")?,
             unread: a.flag("unread"),
             unanswered: a.flag("unanswered"),
             attachment: a.flag("attachment"),
-            no_lists: a.flag("no_lists"),
+            lists,
             everywhere: a.flag("everywhere"),
             zone: Some(self.zone.clone()),
         })
@@ -398,7 +618,14 @@ impl Mail {
                 .sources
                 .iter()
                 .position(|s| s.name() == name)
-                .ok_or("there is no such source")?,
+                .ok_or_else(|| {
+                    let names: Vec<&str> = self.sources.iter().map(|s| s.name()).collect();
+                    Error::from(format!(
+                        "there is no such source; `source` takes one of: {} (left out: {})",
+                        names.join(", "),
+                        names[0]
+                    ))
+                })?,
             None => 0,
         };
         let others: Vec<&str> = self
@@ -408,7 +635,8 @@ impl Mail {
             .filter(|(i, _)| *i != at)
             .map(|(_, s)| s.name())
             .collect();
-        let mut head = json!({"source": self.sources[at].name()});
+        let mut head = json!({"source": self.sources[at].name(),
+            "zone": self.zone.iana_name().unwrap_or("UTC")});
         if !others.is_empty() {
             head["other_sources"] = json!(others);
         }
@@ -549,10 +777,16 @@ impl Mail {
     }
 
     pub fn folders(&mut self, a: Args) -> Result<Value, Error> {
+        let (offset, limit) = (
+            a.number("offset", 0)?,
+            a.number("limit", 200)?.clamp(1, 1000),
+        );
         let (store, _, mut answer) = self.source(a)?;
-        let rows: Vec<Value> = store
-            .folders()?
+        let all = store.folders()?;
+        let rows: Vec<Value> = all
             .iter()
+            .skip(offset)
+            .take(limit)
             .map(|f| {
                 let mut row = json!({"total": f.total, "unread": f.unread,
                     "untrusted": {"folder": cut(&path_text(&f.folder.path), 200)}});
@@ -562,13 +796,26 @@ impl Mail {
                 row
             })
             .collect();
+        answer["total"] = json!(all.len());
+        if offset + rows.len() < all.len() {
+            answer["next_offset"] = json!(offset + rows.len());
+        }
         answer["folders"] = json!(rows);
         Ok(answer)
     }
 
     pub fn search(&mut self, a: Args) -> Result<Value, Error> {
+        if a.flag("awaiting_reply") {
+            return self.awaiting(a);
+        }
+        if !a.0["scan_from"].is_null() {
+            return Err(
+                "`scan_from` goes with `awaiting_reply`; page other searches with `offset`".into(),
+            );
+        }
         let query = self.query(a)?;
         let (offset, limit) = (a.number("offset", 0)?, a.number("limit", 20)?.clamp(1, 100));
+        let (max, own_only) = text_wanted(a)?;
         let zone = self.zone.clone();
         let (store, view, mut answer) = self.source(a)?;
         view.check(&query)?;
@@ -577,18 +824,110 @@ impl Mail {
         let found = store.search(&query, offset, limit)?;
         tell_state(&mut answer, a, &found.state, found.changed, found.undated);
         answer["total"] = json!(found.total);
+        if found.looked_at > 0 {
+            answer["looked_at"] = json!(found.looked_at);
+        }
+        let texts = match max {
+            0 => vec![None; found.items.len()],
+            _ => {
+                let handles: Vec<String> = found.items.iter().map(|h| h.handle.clone()).collect();
+                store.texts(&handles)?
+            }
+        };
         let rows: Vec<Value> = found
             .items
             .iter()
-            .map(|h| {
+            .zip(texts)
+            .map(|(h, text)| {
                 let mut r = row(h, &folders, &zone);
                 if a.flag("preview") && !h.preview.is_empty() {
                     r["untrusted"]["preview"] = json!(cut(&h.preview, 160));
+                }
+                if let Some(text) = text {
+                    add_text(&mut r, &text, max, own_only);
                 }
                 r
             })
             .collect();
         if offset + rows.len() < found.total {
+            answer["next_offset"] = json!(offset + rows.len());
+        }
+        answer["items"] = json!(rows);
+        Ok(answer)
+    }
+
+    /// The owner's mail that no recipient has answered: the mirror of `replied`.
+    fn awaiting(&mut self, a: Args) -> Result<Value, Error> {
+        if !a.0["from"].is_null() {
+            return Err(
+                "with `awaiting_reply` the sender is you; pick the recipient with `to` or `with`"
+                    .into(),
+            );
+        }
+        let mut query = self.query(a)?;
+        let (offset, limit) = (a.number("offset", 0)?, a.number("limit", 20)?.clamp(1, 100));
+        let from = a.number("scan_from", 0)?;
+        let (max, own_only) = text_wanted(a)?;
+        let zone = self.zone.clone();
+        let now = zoned(self.now(), &zone).date();
+        let (store, view, mut answer) = self.source(a)?;
+        view.check(&query)?;
+        let folders = store.folders()?;
+        let owner = view.account.to_lowercase();
+        let sent = with_role(&folders, &[FolderRole::Sent]);
+        let drafts = with_role(&folders, &[FolderRole::Drafts]);
+        // only the mail asked about is read: the sent folder, or without one what carries the owner's address
+        if query.folder.is_none() {
+            match sent.is_empty() {
+                true => query.from = vec![owner.clone()],
+                false => query.folder = Some("sent".into()),
+            }
+        }
+        describe(&mut answer, &query, view.headers_only, &zone);
+        let scan = Scan::read(&mut **store, &query, from, |h| {
+            let m = &h.message;
+            (lies_in(h, &sent) || m.from.iter().any(|c| address_of(c) == owner))
+                && !lies_in(h, &drafts)
+                && m.to
+                    .iter()
+                    .chain(&m.cc)
+                    .chain(&m.bcc)
+                    .any(|c| address_of(c) != owner)
+        })?;
+        scan.tell(&mut answer, a);
+        let answered = store.answered_by_others(&scan.hits)?;
+        let waiting: Vec<&Hit> = scan
+            .hits
+            .iter()
+            .zip(answered)
+            .filter_map(|(h, done)| (!done).then_some(h))
+            .collect();
+        let page: Vec<&Hit> = waiting.iter().skip(offset).take(limit).copied().collect();
+        let texts = match max {
+            0 => vec![None; page.len()],
+            _ => {
+                let handles: Vec<String> = page.iter().map(|h| h.handle.clone()).collect();
+                store.texts(&handles)?
+            }
+        };
+        let rows: Vec<Value> = page
+            .iter()
+            .zip(texts)
+            .map(|(h, text)| {
+                let mut r = row(h, &folders, &zone);
+                if !h.undated {
+                    let sent = zoned(h.message.received_at, &zone).date();
+                    let days = sent.until((jiff::Unit::Day, now)).map(|s| s.get_days());
+                    r["waiting_days"] = json!(days.unwrap_or(0).max(0));
+                }
+                if let Some(text) = text {
+                    add_text(&mut r, &text, max, own_only);
+                }
+                r
+            })
+            .collect();
+        answer["total"] = json!(waiting.len());
+        if offset + rows.len() < waiting.len() {
             answer["next_offset"] = json!(offset + rows.len());
         }
         answer["items"] = json!(rows);
@@ -603,40 +942,19 @@ impl Mail {
         let (store, view, mut answer) = self.source(a)?;
         if view.headers_only {
             return Err(
-                "this source holds headers only: there is no text to find questions in".into(),
+                "this source holds headers only: there is no text to find questions in; give a server source in `source`".into(),
             );
         }
         describe(&mut answer, &query, false, &zone);
         let folders = store.folders()?;
-        let own: Vec<_> = folders
-            .iter()
-            .filter(|f| {
-                let role = f.folder.role.as_ref().and_then(|r| r.known().copied());
-                matches!(role, Some(FolderRole::Sent | FolderRole::Drafts))
-            })
-            .map(|f| f.folder.id)
-            .collect();
+        let own = with_role(&folders, &[FolderRole::Sent, FolderRole::Drafts]);
         let owner = view.account.to_lowercase();
-        let mut hits = Vec::new();
-        let (mut at, mut total) = (from, 0);
-        let (mut state, mut changed, mut undated) = (None::<String>, false, 0);
-        while at - from < SCANNED {
-            let found = store.search(&query, at, SCANNED - (at - from))?;
-            total = found.total;
-            undated = found.undated;
-            changed |= found.changed || state.as_ref().is_some_and(|s| *s != found.state);
-            state.get_or_insert(found.state);
-            if found.items.is_empty() {
-                break;
-            }
-            at += found.items.len();
-            // from others: not what lies in sent or drafts, not what the owner wrote
-            hits.extend(found.items.into_iter().filter(|h| {
-                !h.message.folders.iter().any(|f| own.contains(f))
-                    && !h.message.from.iter().any(|c| address_of(c) == owner)
-            }));
-        }
-        tell_state(&mut answer, a, &state.unwrap_or_default(), changed, undated);
+        // from others: not what lies in sent or drafts, not what the owner wrote
+        let scan = Scan::read(&mut **store, &query, from, |h| {
+            !lies_in(h, &own) && !h.message.from.iter().any(|c| address_of(c) == owner)
+        })?;
+        scan.tell(&mut answer, a);
+        let hits = scan.hits;
         let handles: Vec<String> = hits.iter().map(|h| h.handle.clone()).collect();
         let texts = store.texts(&handles)?;
         let mut asking = Vec::new();
@@ -704,15 +1022,7 @@ impl Mail {
             }
             rows.push(r);
         }
-        answer["scan_from"] = json!(from);
-        answer["scanned"] = json!(at - from);
-        if from.min(total) > 0 {
-            answer["not_scanned_before"] = json!(from.min(total));
-        }
-        if total > at {
-            answer["not_scanned_after"] = json!(total - at);
-            answer["next_scan_from"] = json!(at);
-        }
+        answer["total"] = json!(rows.len());
         answer["in_scanned"] = json!(rows.len());
         if offset + limit < rows.len() {
             answer["next_offset"] = json!(offset + limit);
@@ -731,11 +1041,17 @@ impl Mail {
         let by = match a.text("by").as_deref() {
             Some("sender") => Group::Sender,
             Some("domain") => Group::Domain,
+            Some("recipient") => Group::Recipient,
             Some("folder") => Group::Folder,
             Some("month") => Group::Month,
-            _ => return Err("`by` is sender, domain, folder or month".into()),
+            Some("year") => Group::Year,
+            _ => return Err("`by` is sender, domain, recipient, folder, month or year".into()),
         };
-        let (offset, limit) = (a.number("offset", 0)?, a.number("limit", 20)?.clamp(1, 200));
+        let timed = matches!(by, Group::Month | Group::Year);
+        let offset = a.number("offset", 0)?;
+        let limit = a
+            .number("limit", if timed { 200 } else { 20 })?
+            .clamp(1, 200);
         let zone = self.zone.clone();
         let (store, view, mut answer) = self.source(a)?;
         view.check(&query)?;
@@ -748,30 +1064,44 @@ impl Mail {
             counted.changed,
             counted.undated,
         );
-        answer["total"] = json!(counted.total);
-        answer["groups_total"] = json!(counted.groups.len());
-        if offset + limit < counted.groups.len() {
+        let mut groups = counted.groups;
+        // stable: equal ones stay in the order the store gave
+        match a.text("sort").as_deref() {
+            Some("total") => groups.sort_by_key(|g| std::cmp::Reverse(g.total)),
+            Some("unread") => groups.sort_by_key(|g| std::cmp::Reverse(g.unread)),
+            Some("last") => groups.sort_by_key(|g| std::cmp::Reverse(g.last)),
+            _ => {}
+        }
+        answer["messages"] = json!(counted.total);
+        if counted.looked_at > 0 {
+            answer["looked_at"] = json!(counted.looked_at);
+        }
+        answer["total"] = json!(groups.len());
+        if offset + limit < groups.len() {
             answer["next_offset"] = json!(offset + limit);
         }
-        // senders and folder names are words of others
-        let key = if by == Group::Month {
-            "groups"
-        } else {
-            "untrusted_groups"
-        };
+        // senders, recipients and folder names are words of others
+        let key = if timed { "groups" } else { "untrusted_groups" };
+        let time = |t: Option<Instant>| t.map(|t| minute(t, &zone));
         answer[key] = json!(
-            counted
-                .groups
+            groups
                 .into_iter()
                 .skip(offset)
                 .take(limit)
+                .map(
+                    |g| json!({"key": g.key, "total": g.total, "unread": g.unread,
+                    "answered": g.answered, "list": g.list,
+                    "first": time(g.first), "last": time(g.last)})
+                )
                 .collect::<Vec<_>>()
         );
         Ok(answer)
     }
 
     pub fn show(&mut self, a: Args) -> Result<Value, Error> {
-        let id = a.text("id").ok_or("`id` is needed")?;
+        let id = a
+            .text("id")
+            .ok_or("`id` is needed: the `id` of a row from `search`")?;
         let (offset, max) = (
             a.number("offset", 0)?,
             a.number("max", 4000)?.clamp(1, 20_000),
@@ -786,7 +1116,6 @@ impl Mail {
         item["stable_id"] = json!(m.id.to_string());
         let lists = [
             ("other_from", m.from.get(1..).unwrap_or_default()),
-            ("to", &m.to[..]),
             ("cc", &m.cc[..]),
             ("bcc", &m.bcc[..]),
         ];
@@ -799,20 +1128,14 @@ impl Mail {
                 }
             }
         }
-        if !m.attachments.is_empty() {
-            item["untrusted"]["attachments"] = json!(
-                m.attachments
-                    .iter()
-                    .take(SHOWN)
-                    .map(|x| json!({"name": x.name.as_deref().map(|n| cut(n, 200)),
-                        "type": cut(&x.media_type, 100), "size": x.size}))
-                    .collect::<Vec<_>>()
-            );
-            if m.attachments.len() > SHOWN {
-                item["more_attachments"] = json!(m.attachments.len() - SHOWN);
+        if let Some(mut text) = text {
+            if a.flag("own_only") {
+                let (own, quoted) = own_text(&text.text);
+                text.text = own;
+                if quoted > 0 {
+                    item["quoted_lines_left_out"] = json!(quoted);
+                }
             }
-        }
-        if let Some(text) = text {
             let length = text.text.chars().count();
             let part: String = text.text.chars().skip(offset).take(max).collect();
             item["text_length"] = json!(length);
@@ -850,15 +1173,28 @@ impl Mail {
     }
 
     pub fn thread(&mut self, a: Args) -> Result<Value, Error> {
-        let id = a.text("id").ok_or("`id` is needed")?;
-        let max = a.number("max", 0)?.min(4000);
+        let (offset, limit) = (a.number("offset", 0)?, a.number("limit", 50)?.clamp(1, 100));
+        let (max, own_only) = text_wanted(a)?;
         let zone = self.zone.clone();
         let (store, _, mut answer) = self.source(a)?;
         let folders = store.folders()?;
-        let hits = store.thread(&id)?;
+        let hits = match (a.text("id"), a.text("thread")) {
+            (Some(id), None) => store.thread(&id)?,
+            (None, Some(thread)) => store.thread_by_id(&thread)?,
+            _ => {
+                return Err(
+                    "give either `id` (of a message) or `thread` (of a row from `search`)".into(),
+                );
+            }
+        };
         answer["total"] = json!(hits.len());
-        // a long thread: the latest fifty
-        let shown = &hits[hits.len().saturating_sub(50)..];
+        // pages go back from the latest message; each is oldest first
+        let end = hits.len().saturating_sub(offset);
+        let start = end.saturating_sub(limit);
+        if start > 0 {
+            answer["next_offset"] = json!(offset + (end - start));
+        }
+        let shown = &hits[start..end];
         let texts = if max > 0 {
             let handles: Vec<String> = shown.iter().map(|h| h.handle.clone()).collect();
             store.texts(&handles)?
@@ -871,19 +1207,7 @@ impl Mail {
             .map(|(h, text)| {
                 let mut r = row(h, &folders, &zone);
                 if let Some(text) = text {
-                    r["untrusted"]["text"] = json!(cut(&text.text, max));
-                    if text.cut || text.text.chars().count() > max {
-                        r["text_cut"] = json!(true);
-                    }
-                    if text.garbled {
-                        r["text_garbled"] = json!(true);
-                    }
-                    if text.partly {
-                        r["text_partly"] = json!(true);
-                    }
-                    if !text.hidden.is_empty() {
-                        r["hidden_text"] = json!(true);
-                    }
+                    add_text(&mut r, &text, max, own_only);
                 }
                 r
             })
@@ -903,7 +1227,7 @@ impl SourceConfigView {
     fn check(&self, q: &Query) -> Result<(), String> {
         if self.headers_only && q.attachment {
             return Err(
-                "this source holds headers only: it does not know about attachments".into(),
+                "this source holds headers only and knows nothing of attachments; give a server source in `source`".into(),
             );
         }
         Ok(())
@@ -980,13 +1304,27 @@ mod tests {
     fn days_and_spans_are_days_of_the_zone() {
         let zone = TimeZone::get("Europe/Zurich").unwrap();
         let at = |t: &str, now: &str| {
-            instant(t, Instant::parse(now).ok(), &zone)
+            instant(t, Instant::parse(now).ok(), &zone, false)
                 .unwrap()
                 .to_string()
         };
         assert!(at("2026-05-01", "2026-05-20T00:00:00Z").starts_with("2026-04-30T22:00:00"));
         // across the change of the clock a day is not 24 hours
         assert!(at("1d", "2026-03-29T12:00:00Z").starts_with("2026-03-28T13:00:00"));
+        // months and years by the calendar, and the forms that answers give out
+        assert!(at("1m", "2026-03-31T10:00:00Z").starts_with("2026-02-28T11:00:00"));
+        assert!(at("2y", "2026-03-01T12:00:00Z").starts_with("2024-03-01T12:00:00"));
+        for same in [
+            "2026-05-02T11:00+02:00",
+            "2026-05-02T11:00+02:00[Europe/Zurich]",
+            "2026-05-02T09:00Z",
+        ] {
+            assert!(at(same, "2026-05-20T00:00:00Z").starts_with("2026-05-02T09:00:00"));
+        }
+        let end = |t: &str| instant(t, None, &zone, true).unwrap().to_string();
+        assert!(end("2026-05-01").starts_with("2026-05-01T22:00:00"));
+        assert!(end("2026-05").starts_with("2026-05-31T22:00:00"));
+        assert!(end("2026").starts_with("2026-12-31T23:00:00"));
     }
 
     #[test]

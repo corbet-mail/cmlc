@@ -9,6 +9,7 @@ mod fill;
 #[allow(dead_code)]
 mod stalwart;
 
+mod click;
 mod compare;
 mod measure;
 mod program;

@@ -122,8 +122,12 @@ fn old_mail_is_answered_from_the_inventory() {
     );
     assert_eq!(found["headers_only"], true);
     let domains = ask(dir, &["--source", "old", "count", "--by", "domain"]);
-    assert_eq!(domains["total"], 5);
-    assert_eq!(domains["untrusted_groups"][0], json!(["supplier.test", 2]));
+    assert_eq!(domains["messages"], 5);
+    let first = &domains["untrusted_groups"][0];
+    assert_eq!(
+        (&first["key"], &first["total"]),
+        (&json!("supplier.test"), &json!(2))
+    );
     let id = found["items"][0]["id"].as_str().unwrap();
     let shown = ask(dir, &["--source", "old", "show", id]);
     assert!(shown["message"]["untrusted"].get("text").is_none());
@@ -160,7 +164,7 @@ fn the_program_answers_from_a_server_and_over_mcp() {
     assert_eq!(asked["items"][0]["replied"], true);
     assert_eq!(ask(dir, &["questions", "--unanswered"])["in_scanned"], 0);
     assert_eq!(
-        ask(dir, &["count", "--by", "month", "--no-lists"])["total"],
+        ask(dir, &["count", "--by", "month", "--no-lists"])["messages"],
         4
     );
     let shown = ask(dir, &["show", &quote, "--max", "10"]);
@@ -248,7 +252,7 @@ fn an_answer_says_what_it_does_not_cover() {
     assert_eq!(all["items"][0]["untrusted"]["folder"], "INBOX");
     assert!(all["left_out"].is_string() && all.get("matched").is_none());
     let may = old(&["search", "--after", "2026-05-01", "--from", "ada"]);
-    assert_eq!(may["after"], "2026-05-01T00:00:00+02:00[Europe/Zurich]");
+    assert_eq!(may["after"], "2026-05-01T00:00+02:00");
     assert_eq!(may["matched"], "whole words");
     assert_eq!(
         (&may["total"], &may["undated_left_out"]),
