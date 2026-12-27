@@ -9,6 +9,7 @@ mod answer;
 mod config;
 mod inventory;
 mod mcp;
+mod signin;
 
 use answer::{Args, Mail};
 use clap::{Parser, Subcommand};
@@ -132,6 +133,10 @@ enum Command {
     },
     /// The same as MCP tools on standard input and output.
     Mcp,
+    /// Sign in at the identity provider of the source: shows an address and a code, and waits.
+    SignIn,
+    /// End that sign-in, at the provider and on this machine.
+    SignOut,
 }
 
 /// A command as the tool name and arguments of its MCP tool: one path for both.
@@ -198,20 +203,33 @@ fn as_call(command: &Command) -> (&'static str, Value) {
             put("max", json!(max));
             "thread"
         }
-        Command::Mcp => "mcp",
+        // Not questions: `run` has dealt with them before this.
+        Command::Mcp | Command::SignIn | Command::SignOut => "",
     };
     (name, Value::Object(a))
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    // Whether a configuration was chosen: the advice how to sign in names that one.
+    let chosen =
+        cli.config.is_some() || std::env::var_os("CMLC_CONFIG").is_some_and(|v| !v.is_empty());
     let path = config::locate(cli.config)?;
     let config = config::Config::read(&path)?;
+    let chosen = chosen.then(|| std::path::absolute(&path).unwrap_or_else(|_| path.clone()));
+    if matches!(cli.command, Command::SignIn | Command::SignOut) {
+        let (name, url, issuer, client, session, scopes) = config.sign_in(cli.source.as_deref())?;
+        let again = signin::command(chosen.as_deref(), name);
+        return match cli.command {
+            Command::SignIn => signin::sign_in(url, issuer, client, session, scopes, &again),
+            _ => signin::sign_out(url, issuer, client, session, &again),
+        };
+    }
     let zone = config.zone()?;
     let now = match &cli.now {
         Some(n) => Some(answer::instant(n, None, &zone).ok_or("--now takes a day or an instant")?),
         None => None,
     };
-    let mut mail = Mail::new(config.source, now, zone);
+    let mut mail = Mail::new(config.source, now, zone, chosen);
     if matches!(cli.command, Command::Mcp) {
         return mcp::serve(
             &mut mail,

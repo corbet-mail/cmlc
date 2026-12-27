@@ -24,9 +24,18 @@ pub enum SourceConfig {
     Jmap {
         name: String,
         url: String,
-        user: String,
+        /// With `password`, for a server without an identity provider.
+        user: Option<String>,
         /// `env:NAME` or `file:PATH`.
-        password: String,
+        password: Option<String>,
+        /// The identity provider to sign in at (`cmlc sign-in`), with `client`.
+        issuer: Option<String>,
+        /// The id this program has at the provider.
+        client: Option<String>,
+        /// The session file; else the one the tools share.
+        session: Option<PathBuf>,
+        /// The scopes asked for; else those of [`crate::signin::SCOPES`].
+        scopes: Option<Vec<String>>,
         /// The account's name in the session.
         account: String,
     },
@@ -70,6 +79,36 @@ impl Config {
         }
     }
 
+    /// What `sign-in` and `sign-out` work on: the source named, else the first that has a provider.
+    #[allow(clippy::type_complexity)]
+    pub fn sign_in(
+        &self,
+        named: Option<&str>,
+    ) -> Result<(&str, &str, &str, &str, Option<&Path>, Option<&[String]>), String> {
+        self.source
+            .iter()
+            .filter(|s| named.is_none_or(|n| s.name() == n))
+            .find_map(|s| match s {
+                SourceConfig::Jmap {
+                    url,
+                    issuer: Some(issuer),
+                    client: Some(client),
+                    session,
+                    scopes,
+                    ..
+                } => Some((
+                    s.name(),
+                    url.as_str(),
+                    issuer.as_str(),
+                    client.as_str(),
+                    session.as_deref(),
+                    scopes.as_deref(),
+                )),
+                _ => None,
+            })
+            .ok_or_else(|| "no such source with an issuer and a client".into())
+    }
+
     pub fn read(path: &Path) -> Result<Config, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("the configuration cannot be read: {}", e.kind()))?;
@@ -95,7 +134,35 @@ impl Config {
         for source in &mut config.source {
             match source {
                 SourceConfig::Inventory { path, .. } => *path = base.join(&*path),
-                SourceConfig::Jmap { password, .. } => {
+                SourceConfig::Jmap {
+                    user,
+                    password,
+                    issuer,
+                    client,
+                    session,
+                    scopes,
+                    ..
+                } => {
+                    let by_password = user.is_some() || password.is_some();
+                    let by_provider = issuer.is_some()
+                        || client.is_some()
+                        || session.is_some()
+                        || scopes.is_some();
+                    if by_password && by_provider {
+                        return Err("a server takes either user and password or issuer and client, not both".into());
+                    }
+                    if by_provider {
+                        if issuer.is_none() || client.is_none() {
+                            return Err("a sign-in needs both issuer and client".into());
+                        }
+                        if let Some(file) = session {
+                            *file = base.join(&*file);
+                        }
+                        continue;
+                    }
+                    let (Some(_), Some(password)) = (user, password) else {
+                        return Err("a server needs user and password, or issuer and client".into());
+                    };
                     if let Some(file) = password.strip_prefix("file:") {
                         *password = format!("file:{}", base.join(file).display());
                     } else if !password.starts_with("env:") {

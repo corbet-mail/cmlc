@@ -13,3 +13,4 @@ mod stalwart;
 mod compare;
 mod measure;
 mod program;
+mod signin;

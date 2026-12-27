@@ -130,6 +130,21 @@ pub fn call(mail: &mut Mail, name: &str, args: Args) -> Result<Value, String> {
         .find(|t| t["name"] == name)
         .ok_or("there is no such tool")?;
     checked(&tool["inputSchema"], args.0)?;
+    let failed = match answer(mail, name, Args(args.0)) {
+        Ok(found) => return Ok(found),
+        Err(e) => e,
+    };
+    // A token can end while the server runs: renewed and asked again once, never more.
+    if !failed.is_refused() || !mail.renewed(Args(args.0))? {
+        return Err(failed.0);
+    }
+    answer(mail, name, Args(args.0)).map_err(|e| match e.is_refused() {
+        true => format!("{e}: run `{}`", mail.advice(args)),
+        false => e.0,
+    })
+}
+
+fn answer(mail: &mut Mail, name: &str, args: Args) -> Result<Value, cmlb::Error> {
     match name {
         "folders" => mail.folders(args),
         "search" => mail.search(args),

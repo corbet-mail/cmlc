@@ -5,9 +5,11 @@
 
 use crate::config::{self, SourceConfig};
 use crate::inventory;
+use crate::signin::{self, Signed};
 use cmlb::*;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::result::Result;
 
 /// The most messages `questions` reads the text of at a time.
@@ -92,12 +94,12 @@ impl Args<'_> {
 pub struct Mail {
     sources: Vec<SourceConfig>,
     open: HashMap<String, Box<dyn MailStore>>,
+    /// The sign-ins of the sources that have one, by name.
+    signed: HashMap<String, Signed>,
     fixed_now: Option<Instant>,
     zone: TimeZone,
-}
-
-fn said(e: Error) -> String {
-    e.0
+    /// The configuration that was chosen, for the advice how to sign in.
+    config: Option<PathBuf>,
 }
 
 /// At most `max` characters.
@@ -336,11 +338,18 @@ fn tell_state(answer: &mut Value, a: Args, state: &str, changed: bool, undated: 
 }
 
 impl Mail {
-    pub fn new(sources: Vec<SourceConfig>, fixed_now: Option<Instant>, zone: TimeZone) -> Mail {
+    pub fn new(
+        sources: Vec<SourceConfig>,
+        fixed_now: Option<Instant>,
+        zone: TimeZone,
+        config: Option<PathBuf>,
+    ) -> Mail {
         Mail {
+            config,
             zone,
             sources,
             open: HashMap::new(),
+            signed: HashMap::new(),
             fixed_now,
         }
     }
@@ -381,7 +390,7 @@ impl Mail {
     fn source(
         &mut self,
         a: Args,
-    ) -> Result<(&mut Box<dyn MailStore>, SourceConfigView, Value), String> {
+    ) -> Result<(&mut Box<dyn MailStore>, SourceConfigView, Value), Error> {
         let at = match a.text("source") {
             Some(name) => self
                 .sources
@@ -415,6 +424,42 @@ impl Mail {
         if view.headers_only {
             head["headers_only"] = json!(true);
         }
+        // Asked before every question, also one that an open store answers: after `sign-out`, or
+        // once the sign-in has ended, nothing is read with a token still in memory.
+        if let SourceConfig::Jmap {
+            url,
+            issuer: Some(issuer),
+            client: Some(client),
+            session,
+            ..
+        } = &self.sources[at]
+        {
+            let fresh = match self.signed.get_mut(&name) {
+                // The second try of a question, after a refusal: the login that the renewal gave
+                // is the one used. Asking again here could renew a second time.
+                Some(signed) if signed.renewed => {
+                    signed.renewed = false;
+                    Ok(None)
+                }
+                // Without an open store the next connection is made with the login of now, not
+                // with an older one, whose refusal would renew nothing.
+                Some(signed) => signed.session.login().map(|login| {
+                    if !self.open.contains_key(&name) {
+                        signed.login = login;
+                    }
+                    None
+                }),
+                None => Signed::open(url, issuer, client, session.as_deref()).map(Some),
+            };
+            match fresh {
+                Ok(Some(signed)) => {
+                    self.open.remove(&name);
+                    self.signed.insert(name.clone(), signed);
+                }
+                Ok(None) => {}
+                Err(e) => return Err(self.lost(&name, e).into()),
+            }
+        }
         if !self.open.contains_key(&name) {
             let store: Box<dyn MailStore> = match &self.sources[at] {
                 SourceConfig::Jmap {
@@ -424,9 +469,15 @@ impl Mail {
                     account,
                     ..
                 } => {
-                    let secret = cmll::Secret::new(config::password(password)?);
-                    let login = cmll::Login::basic(url, user, secret);
-                    Box::new(Jmap::connect(&login, account).map_err(said)?)
+                    let login = match (self.signed.get(&name), user, password) {
+                        (Some(signed), ..) => signed.login.clone(),
+                        (None, Some(user), Some(password)) => {
+                            let secret = cmll::Secret::new(config::password(password)?);
+                            cmll::Login::basic(url, user, secret)
+                        }
+                        _ => return Err("the source has no sign-in".into()),
+                    };
+                    Box::new(Jmap::connect(&login, account)?)
                 }
                 SourceConfig::Inventory { path, .. } => {
                     Box::new(inventory::read(&view.account, path)?)
@@ -435,6 +486,49 @@ impl Mail {
             self.open.insert(name.clone(), store);
         }
         Ok((self.open.get_mut(&name).expect("opened"), view, head))
+    }
+
+    /// What to say of a failed sign-in. One that has ended is forgotten, with the store made from it,
+    /// so that a long-running server takes up the next `sign-in` as a new one.
+    fn lost(&mut self, name: &str, e: cmll::Error) -> String {
+        if matches!(e, cmll::Error::NotSignedIn | cmll::Error::SignInAgain) {
+            self.signed.remove(name);
+            self.open.remove(name);
+        }
+        signin::said(&e, &self.command(name))
+    }
+
+    /// The source a question goes to: the one named, else the first.
+    fn name_of(&self, a: Args) -> String {
+        a.text("source")
+            .unwrap_or_else(|| self.sources[0].name().to_owned())
+    }
+
+    fn command(&self, source: &str) -> String {
+        signin::command(self.config.as_deref(), source)
+    }
+
+    /// The command that signs in for the source of this question.
+    pub fn advice(&self, a: Args) -> String {
+        self.command(&self.name_of(a))
+    }
+
+    /// After the server refused a question: renews the token of a sign-in, and says that the
+    /// question is worth asking once more.
+    pub fn renewed(&mut self, a: Args) -> Result<bool, String> {
+        let name = self.name_of(a);
+        let Some(signed) = self.signed.get_mut(&name) else {
+            return Ok(false);
+        };
+        match signed.session.login_after_refusal(&signed.login) {
+            Ok(login) => {
+                signed.login = login;
+                signed.renewed = true;
+                self.open.remove(&name);
+                Ok(true)
+            }
+            Err(e) => Err(self.lost(&name, e)),
+        }
     }
 
     /// The person's account: that of the first server source. It makes ids of old mail equal to those the
@@ -449,11 +543,10 @@ impl Mail {
             .unwrap_or_default()
     }
 
-    pub fn folders(&mut self, a: Args) -> Result<Value, String> {
+    pub fn folders(&mut self, a: Args) -> Result<Value, Error> {
         let (store, _, mut answer) = self.source(a)?;
         let rows: Vec<Value> = store
-            .folders()
-            .map_err(said)?
+            .folders()?
             .iter()
             .map(|f| {
                 let mut row = json!({"total": f.total, "unread": f.unread,
@@ -468,15 +561,15 @@ impl Mail {
         Ok(answer)
     }
 
-    pub fn search(&mut self, a: Args) -> Result<Value, String> {
+    pub fn search(&mut self, a: Args) -> Result<Value, Error> {
         let query = self.query(a)?;
         let (offset, limit) = (a.number("offset", 0)?, a.number("limit", 20)?.clamp(1, 100));
         let zone = self.zone.clone();
         let (store, view, mut answer) = self.source(a)?;
         view.check(&query)?;
         describe(&mut answer, &query, view.headers_only, &zone);
-        let folders = store.folders().map_err(said)?;
-        let found = store.search(&query, offset, limit).map_err(said)?;
+        let folders = store.folders()?;
+        let found = store.search(&query, offset, limit)?;
         tell_state(&mut answer, a, &found.state, found.changed, found.undated);
         answer["total"] = json!(found.total);
         let rows: Vec<Value> = found
@@ -497,7 +590,7 @@ impl Mail {
         Ok(answer)
     }
 
-    pub fn questions(&mut self, a: Args) -> Result<Value, String> {
+    pub fn questions(&mut self, a: Args) -> Result<Value, Error> {
         let query = self.query(a)?;
         let (offset, limit) = (a.number("offset", 0)?, a.number("limit", 10)?.clamp(1, 50));
         let from = a.number("scan_from", 0)?;
@@ -509,7 +602,7 @@ impl Mail {
             );
         }
         describe(&mut answer, &query, false, &zone);
-        let folders = store.folders().map_err(said)?;
+        let folders = store.folders()?;
         let own: Vec<_> = folders
             .iter()
             .filter(|f| {
@@ -523,9 +616,7 @@ impl Mail {
         let (mut at, mut total) = (from, 0);
         let (mut state, mut changed, mut undated) = (None::<String>, false, 0);
         while at - from < SCANNED {
-            let found = store
-                .search(&query, at, SCANNED - (at - from))
-                .map_err(said)?;
+            let found = store.search(&query, at, SCANNED - (at - from))?;
             total = found.total;
             undated = found.undated;
             changed |= found.changed || state.as_ref().is_some_and(|s| *s != found.state);
@@ -542,14 +633,14 @@ impl Mail {
         }
         tell_state(&mut answer, a, &state.unwrap_or_default(), changed, undated);
         let handles: Vec<String> = hits.iter().map(|h| h.handle.clone()).collect();
-        let texts = store.texts(&handles).map_err(said)?;
+        let texts = store.texts(&handles)?;
         let mut asking = Vec::new();
         let (mut partly, mut quoted) = (Vec::new(), 0);
         let mut hiding = Vec::new();
         for (h, text) in hits.into_iter().zip(texts) {
             let mut text = text.unwrap_or_default();
             if text.cut
-                && let Some(all) = store.full_text(&h.handle).map_err(said)?
+                && let Some(all) = store.full_text(&h.handle)?
             {
                 text = all;
             }
@@ -577,7 +668,7 @@ impl Mail {
             answer["quoted_lines_left_out"] = json!(quoted);
         }
         let asking_hits: Vec<Hit> = asking.iter().map(|(h, ..)| h.clone()).collect();
-        let replies = store.replied(&asking_hits).map_err(said)?;
+        let replies = store.replied(&asking_hits)?;
         if replies.marks_only {
             answer["replied_from"] =
                 json!("only the mark answered: there is no sent folder to look in");
@@ -630,7 +721,7 @@ impl Mail {
         Ok(answer)
     }
 
-    pub fn count(&mut self, a: Args) -> Result<Value, String> {
+    pub fn count(&mut self, a: Args) -> Result<Value, Error> {
         let query = self.query(a)?;
         let by = match a.text("by").as_deref() {
             Some("sender") => Group::Sender,
@@ -644,7 +735,7 @@ impl Mail {
         let (store, view, mut answer) = self.source(a)?;
         view.check(&query)?;
         describe(&mut answer, &query, view.headers_only, &zone);
-        let counted = store.count(&query, by).map_err(said)?;
+        let counted = store.count(&query, by)?;
         tell_state(
             &mut answer,
             a,
@@ -674,7 +765,7 @@ impl Mail {
         Ok(answer)
     }
 
-    pub fn show(&mut self, a: Args) -> Result<Value, String> {
+    pub fn show(&mut self, a: Args) -> Result<Value, Error> {
         let id = a.text("id").ok_or("`id` is needed")?;
         let (offset, max) = (
             a.number("offset", 0)?,
@@ -682,9 +773,9 @@ impl Mail {
         );
         let zone = self.zone.clone();
         let (store, _, mut answer) = self.source(a)?;
-        let folders = store.folders().map_err(said)?;
-        let hit = store.get(&id).map_err(said)?;
-        let text = store.full_text(&hit.handle).map_err(said)?;
+        let folders = store.folders()?;
+        let hit = store.get(&id)?;
+        let text = store.full_text(&hit.handle)?;
         let m = &hit.message;
         let mut item = row(&hit, &folders, &zone);
         item["stable_id"] = json!(m.id.to_string());
@@ -753,19 +844,19 @@ impl Mail {
         Ok(answer)
     }
 
-    pub fn thread(&mut self, a: Args) -> Result<Value, String> {
+    pub fn thread(&mut self, a: Args) -> Result<Value, Error> {
         let id = a.text("id").ok_or("`id` is needed")?;
         let max = a.number("max", 0)?.min(4000);
         let zone = self.zone.clone();
         let (store, _, mut answer) = self.source(a)?;
-        let folders = store.folders().map_err(said)?;
-        let hits = store.thread(&id).map_err(said)?;
+        let folders = store.folders()?;
+        let hits = store.thread(&id)?;
         answer["total"] = json!(hits.len());
         // a long thread: the latest fifty
         let shown = &hits[hits.len().saturating_sub(50)..];
         let texts = if max > 0 {
             let handles: Vec<String> = shown.iter().map(|h| h.handle.clone()).collect();
-            store.texts(&handles).map_err(said)?
+            store.texts(&handles)?
         } else {
             vec![None; shown.len()]
         };

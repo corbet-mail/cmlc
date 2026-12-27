@@ -35,6 +35,22 @@ path = "old.sqlite"
 
 The first source answers unless `--source NAME` picks another. Relative paths start at the folder of the configuration.
 
+## Sign in instead of a password
+
+Where the server takes tokens of an identity provider, give the source these in place of `user` and `password` (both together are refused):
+
+```toml
+url = "https://mail.example.org"
+issuer = "https://id.example.org"
+client = "a-client-id"               # of a public client with the device grant
+# session = "session.json"           # else the one file the tools share
+# scopes = ["openid", "email", "profile", "offline_access"]
+```
+
+`cmlc sign-in` shows an address and a code and waits; `cmlc sign-out` ends it. The other commands and `cmlc mcp` never start a sign-in: they say which command to run. `sign-in` writes the session file (the tokens, readable by you only) and renewals rewrite it; `sign-out` removes it and asks the provider to take the token back, which a provider may not offer or may fail to do: the command says so, and the sign-in then has to be ended there. One sign-in serves `cmlc`, `crmc` and `calc` when they name the same server, issuer and client; with another server give each its own `session`.
+
+The sign-in gives the full rights of the person at that server, to change and send too. Only the program restricts itself to reading. Whoever can read the session file can do all of that until the sign-in is ended at the provider or runs out, so it is worth as much as a password. `dedup` does not use it.
+
 ## Ask
 
     cmlc folders
