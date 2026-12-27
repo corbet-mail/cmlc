@@ -443,12 +443,13 @@ impl Mail {
                     signed.renewed = false;
                     Ok(None)
                 }
-                // A login that has been renewed meanwhile makes a new connection: the open one
-                // still sends the old token.
+                // Reconnect on every login: another program may have renewed the session file,
+                // and a login cannot be compared with the one before.
                 Some(signed) => signed.session.login().map(|login| {
-                    if signed.take(login) {
-                        self.open.remove(&name);
-                    }
+                    #[cfg(test)]
+                    signin::after_login();
+                    signed.login = login;
+                    self.open.remove(&name);
                     None
                 }),
                 None => Signed::open(url, issuer, client, session.as_deref()).map(Some),
@@ -524,7 +525,9 @@ impl Mail {
         };
         match signed.session.login_after_refusal(&signed.login) {
             Ok(login) => {
-                signed.take(login);
+                #[cfg(test)]
+                signin::after_login();
+                signed.login = login;
                 signed.renewed = true;
                 self.open.remove(&name);
                 Ok(true)
@@ -1003,5 +1006,310 @@ mod tests {
             serde_json::from_str::<Value>(&out).unwrap(),
             serde_json::from_str::<Value>(&told).unwrap()
         );
+    }
+
+    #[test]
+    fn a_login_renewed_by_another_program_before_the_next_question_is_used_while_the_provider_is_away()
+     {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::path::Path;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        #[derive(Default)]
+        struct State {
+            serial: u32,
+            accepted: Vec<String>,
+            refuse_once: bool,
+            provider_down: bool,
+            asked: u32,
+            rejected: u32,
+        }
+
+        struct Fake {
+            url: String,
+            addr: std::net::SocketAddr,
+            state: Arc<Mutex<State>>,
+            stop: Arc<AtomicBool>,
+            thread: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl Fake {
+            fn start() -> Fake {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let url = format!("http://{addr}");
+                let state = Arc::new(Mutex::new(State::default()));
+                let stop = Arc::new(AtomicBool::new(false));
+                let (shared, base, stopping) = (state.clone(), url.clone(), stop.clone());
+                let thread = std::thread::spawn(move || {
+                    for stream in listener.incoming() {
+                        if stopping.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let Ok(mut stream) = stream else { break };
+                        let mut read = BufReader::new(&stream);
+                        let (mut path, mut auth, mut length) = (String::new(), String::new(), 0);
+                        loop {
+                            let mut line = String::new();
+                            if read.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                break;
+                            }
+                            if path.is_empty() {
+                                path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+                            } else if let Some((name, value)) = line.split_once(':') {
+                                match name.to_ascii_lowercase().as_str() {
+                                    "authorization" => auth = value.trim().to_owned(),
+                                    "content-length" => length = value.trim().parse().unwrap_or(0),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        let mut sent = vec![0; length];
+                        let _ = read.read_exact(&mut sent);
+                        let (status, body) = {
+                            let mut st = shared.lock().unwrap();
+                            match path.as_str() {
+                                "/.well-known/openid-configuration" => (
+                                    200,
+                                    json!({
+                                        "issuer": base,
+                                        "device_authorization_endpoint": format!("{base}/device"),
+                                        "token_endpoint": format!("{base}/token"),
+                                        "revocation_endpoint": format!("{base}/revoke")
+                                    }),
+                                ),
+                                "/device" => (
+                                    200,
+                                    json!({
+                                        "device_code": "d",
+                                        "user_code": "ABCD-EFGH",
+                                        "verification_uri": format!("{base}/verify"),
+                                        "expires_in": 60,
+                                        "interval": 1
+                                    }),
+                                ),
+                                "/token" => {
+                                    st.asked += 1;
+                                    if st.provider_down {
+                                        (503, json!({"error": "temporarily_unavailable"}))
+                                    } else {
+                                        st.serial += 1;
+                                        let token = format!("access-{}", st.serial);
+                                        st.accepted.push(token.clone());
+                                        (
+                                            200,
+                                            json!({
+                                                "access_token": token,
+                                                "token_type": "Bearer",
+                                                "id_token": "x.eyJzdWIiOiJhIn0.x",
+                                                "expires_in": 3600,
+                                                "refresh_token": format!("refresh-{}", st.serial)
+                                            }),
+                                        )
+                                    }
+                                }
+                                _ => {
+                                    let valid =
+                                        st.accepted.iter().any(|t| auth == format!("Bearer {t}"));
+                                    if st.refuse_once || !valid {
+                                        st.refuse_once = false;
+                                        st.rejected += 1;
+                                        (401, json!({}))
+                                    } else if path == "/.well-known/jmap" {
+                                        (
+                                            200,
+                                            json!({
+                                                "capabilities": {
+                                                    "urn:ietf:params:jmap:core": {},
+                                                    "urn:ietf:params:jmap:mail": {}
+                                                },
+                                                "accounts": {
+                                                    "a": {
+                                                        "name": "someone@example.org",
+                                                        "isPersonal": true,
+                                                        "isReadOnly": false,
+                                                        "accountCapabilities": {
+                                                            "urn:ietf:params:jmap:mail": {}
+                                                        }
+                                                    }
+                                                },
+                                                "apiUrl": format!("{base}/api/"),
+                                                "downloadUrl": format!("{base}/dl/"),
+                                                "uploadUrl": format!("{base}/up/"),
+                                                "state": "s"
+                                            }),
+                                        )
+                                    } else {
+                                        let calls = serde_json::from_slice::<Value>(&sent).unwrap();
+                                        let answers: Vec<Value> = calls["methodCalls"]
+                                            .as_array()
+                                            .unwrap()
+                                            .iter()
+                                            .map(|call| {
+                                                let name = call[0].as_str().unwrap();
+                                                let list = if name == "Mailbox/get" {
+                                                    vec![json!({
+                                                        "id": "f",
+                                                        "name": "Inbox",
+                                                        "role": "inbox",
+                                                        "parentId": null,
+                                                        "totalEmails": 1,
+                                                        "unreadEmails": 1
+                                                    })]
+                                                } else {
+                                                    Vec::new()
+                                                };
+                                                json!([name, {
+                                                    "accountId": "a",
+                                                    "state": "s",
+                                                    "list": list,
+                                                    "notFound": []
+                                                }, call[2]])
+                                            })
+                                            .collect();
+                                        (
+                                            200,
+                                            json!({
+                                                "methodResponses": answers,
+                                                "sessionState": "s"
+                                            }),
+                                        )
+                                    }
+                                }
+                            }
+                        };
+                        let body = body.to_string();
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                });
+                Fake {
+                    url,
+                    addr,
+                    state,
+                    stop,
+                    thread: Some(thread),
+                }
+            }
+        }
+
+        impl Drop for Fake {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                let _ = TcpStream::connect(self.addr);
+                if let Some(thread) = self.thread.take() {
+                    let _ = thread.join();
+                }
+            }
+        }
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let make_mail = |url: &str, session: &Path| {
+            Mail::new(
+                vec![SourceConfig::Jmap {
+                    name: "live".to_owned(),
+                    url: url.to_owned(),
+                    user: None,
+                    password: None,
+                    issuer: Some(url.to_owned()),
+                    client: Some("a-client".to_owned()),
+                    session: Some(session.to_path_buf()),
+                    scopes: None,
+                    account: "someone@example.org".to_owned(),
+                }],
+                None,
+                TimeZone::UTC,
+                None,
+            )
+        };
+
+        let ask_folders = |mail: &mut Mail| crate::mcp::call(mail, "folders", Args(&json!({})));
+
+        for case in ["open", "subsequent", "refusal"] {
+            let fake = Fake::start();
+            let dir = TempDir(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("target/tmp")
+                    .join(format!("concurrent-renew-{case}-{}", std::process::id())),
+            );
+            let _ = std::fs::remove_dir_all(&dir.0);
+            std::fs::create_dir_all(&dir.0).unwrap();
+            let session = dir.0.join("state/session.json");
+            cmll::signin::SignIn::new(&fake.url, "a-client", &signin::SCOPES, &fake.url)
+                .start(&session)
+                .unwrap()
+                .wait()
+                .unwrap();
+
+            let mut first = make_mail(&fake.url, &session);
+            let mut other = make_mail(&fake.url, &session);
+            let other_state = fake.state.clone();
+            let renew_by_other = move || {
+                other_state.lock().unwrap().refuse_once = true;
+                let answer = ask_folders(&mut other).unwrap();
+                assert!(answer.to_string().contains("Inbox"), "{answer}");
+            };
+
+            let old_token = match case {
+                "open" => {
+                    signin::on_after_login(renew_by_other);
+                    let answer = ask_folders(&mut first).unwrap();
+                    assert!(answer.to_string().contains("Inbox"), "{answer}");
+                    "access-1"
+                }
+                "subsequent" => {
+                    assert!(ask_folders(&mut first).is_ok());
+                    signin::on_after_login(renew_by_other);
+                    let answer = ask_folders(&mut first).unwrap();
+                    assert!(answer.to_string().contains("Inbox"), "{answer}");
+                    "access-1"
+                }
+                "refusal" => {
+                    assert!(ask_folders(&mut first).is_ok());
+                    fake.state.lock().unwrap().accepted.clear();
+                    signin::on_after_login(move || {
+                        signin::on_after_login(renew_by_other);
+                    });
+                    let answer = ask_folders(&mut first).unwrap();
+                    assert!(answer.to_string().contains("Inbox"), "{answer}");
+                    "access-2"
+                }
+                _ => unreachable!(),
+            };
+
+            // The old token expires while the provider is away; the newer token in the session
+            // file stays valid and must answer the next question without calling the provider.
+            let (asked, rejected) = {
+                let mut st = fake.state.lock().unwrap();
+                st.accepted.retain(|t| t != old_token);
+                assert!(!st.accepted.is_empty());
+                st.provider_down = true;
+                (st.asked, st.rejected)
+            };
+
+            let answer = ask_folders(&mut first);
+            assert!(
+                answer
+                    .as_ref()
+                    .is_ok_and(|v| v.to_string().contains("Inbox")),
+                "{case}: {answer:?}"
+            );
+            let st = fake.state.lock().unwrap();
+            assert_eq!(st.asked, asked, "{case}: provider was asked");
+            assert_eq!(st.rejected, rejected, "{case}: old token was sent");
+        }
     }
 }

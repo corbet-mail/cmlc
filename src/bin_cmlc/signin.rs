@@ -22,10 +22,6 @@ fn file(session: Option<&Path>) -> cmll::Result<PathBuf> {
 pub struct Signed {
     pub session: Session,
     pub login: Login,
-    /// The session file, and what it held when `login` was taken from it: a login cannot be compared,
-    /// but every renewal, by this program or another, rewrites the file.
-    file: PathBuf,
-    seen: Vec<u8>,
     /// `login` has just been renewed after a refusal and the question is about to be asked again.
     pub renewed: bool,
 }
@@ -38,15 +34,13 @@ impl Signed {
         client: &str,
         session: Option<&Path>,
     ) -> cmll::Result<Signed> {
-        let file = file(session)?;
-        let session = Session::open(&file, url)?.only_for(issuer, client)?;
+        let session = Session::open(&file(session)?, url)?.only_for(issuer, client)?;
         let login = session.login()?;
-        let seen = std::fs::read(&file).unwrap_or_default();
+        #[cfg(test)]
+        after_login();
         Ok(Signed {
             session,
             login,
-            file,
-            seen,
             renewed: false,
         })
     }
@@ -102,12 +96,21 @@ pub fn command(config: Option<&Path>, source: &str) -> String {
     )
 }
 
-impl Signed {
-    /// Takes `login` as the one to connect with; whether it may differ from the one before.
-    pub fn take(&mut self, login: Login) -> bool {
-        self.login = login;
-        let now = std::fs::read(&self.file).unwrap_or_default();
-        std::mem::replace(&mut self.seen, now) != self.seen
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_LOGIN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub fn on_after_login(hook: impl FnOnce() + 'static) {
+    AFTER_LOGIN.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+pub fn after_login() {
+    if let Some(hook) = AFTER_LOGIN.with(|cell| cell.borrow_mut().take()) {
+        hook();
     }
 }
 
