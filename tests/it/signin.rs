@@ -31,8 +31,13 @@ struct State {
     lifetime: u32,
     /// The mail server refuses every token.
     refuses: bool,
-    /// The tokens end at the moment the text of a mail is asked for.
+    /// The token used ends at the moment the text of a mail is asked for.
     ends_at_text: bool,
+    /// A new token ends the older ones.
+    rotates: bool,
+    /// How often the mail server refused a token, and how often in a request for a mail's text.
+    rejected: u32,
+    rejected_texts: u32,
     /// The mail server fails at everything.
     down: bool,
 }
@@ -107,6 +112,9 @@ fn answer(state: &mut State, base: &str, path: &str, auth: &str, sent: &[u8]) ->
             } else {
                 state.person
             };
+            if state.rotates {
+                state.accepted.clear();
+            }
             state.accepted.push((token.clone(), person));
             (
                 200,
@@ -127,6 +135,9 @@ fn answer(state: &mut State, base: &str, path: &str, auth: &str, sent: &[u8]) ->
                 .map(|(_, holder)| *holder);
             let basic = auth.starts_with("Basic ");
             if !basic && (state.refuses || holder.is_none()) {
+                state.rejected += 1;
+                state.rejected_texts +=
+                    u32::from(String::from_utf8_lossy(sent).contains("bodyValues"));
                 return (401, json!({}));
             }
             if path == "/.well-known/jmap" {
@@ -149,7 +160,11 @@ fn answer(state: &mut State, base: &str, path: &str, auth: &str, sent: &[u8]) ->
             };
             if state.ends_at_text && calls.iter().any(text) {
                 state.ends_at_text = false;
-                state.accepted.clear();
+                state
+                    .accepted
+                    .retain(|(token, _)| auth != format!("Bearer {token}"));
+                state.rejected += 1;
+                state.rejected_texts += 1;
                 return (401, json!({}));
             }
             let answers: Vec<Value> = calls
@@ -365,7 +380,7 @@ fn sign_out_leaves_the_session_of_another_client() {
 fn advice(dir: &Path, source: &str) -> String {
     let config = dir.join("cmlc.toml");
     format!(
-        "run `cmlc sign-in --config {} --source {source}`",
+        "run `cmlc sign-in --config {} --source={source}`",
         config.display()
     )
 }
@@ -509,6 +524,8 @@ fn a_token_that_ends_between_two_requests_of_a_question_is_renewed_once() {
     let (failed, said) = server.ask("show", json!({"id": "m"}));
     assert!(!failed && said.contains("Dear Ann"), "{said}");
     assert_eq!(fake.state().asked, before + 1);
+    // the refusal is passed on at once, not tried again by size with the same token
+    assert_eq!(fake.state().rejected_texts, 1);
 }
 
 #[test]
@@ -537,7 +554,7 @@ fn the_advice_quotes_the_configuration_and_the_source() {
     let source = "[[source]]\nkind = \"jmap\"\nname = \"my mail\"\nurl = \"http://127.0.0.1:1\"\naccount = \"someone@example.org\"\nissuer = \"http://127.0.0.1:1\"\nclient = \"a-client\"\nsession = \"session.json\"\n";
     std::fs::write(&config, source).unwrap();
     let quoted = format!("'{}'", config.display().to_string().replace('\'', r"'\''"));
-    let wanted = format!("run `cmlc sign-in --config {quoted} --source 'my mail'`");
+    let wanted = format!("run `cmlc sign-in --config {quoted} --source='my mail'`");
     let (ok, said) = run(&dir.0, "folders");
     assert!(!ok && said.contains(&wanted), "{said}");
     // one named in the environment is chosen as well
@@ -548,4 +565,121 @@ fn the_advice_quotes_the_configuration_and_the_source() {
         .unwrap();
     let said = String::from_utf8(out.stderr).unwrap();
     assert!(said.contains(&wanted), "{said}");
+}
+
+#[test]
+fn a_login_renewed_before_the_question_makes_a_new_connection() {
+    let (fake, _dir, mut server, _id) = holding("renewed-ahead");
+    fake.state().rotates = true;
+    // tokens this short are renewed ahead of every use, and the older one ends with that
+    fake.state().lifetime = 30;
+    fake.state().accepted.clear();
+    assert!(!server.ask("search", json!({})).0);
+    let asked = fake.state().asked;
+    let rejected = fake.state().rejected;
+    let (failed, said) = server.ask("search", json!({}));
+    assert!(!failed && said.contains("for Ann"), "{said}");
+    assert_eq!(fake.state().asked, asked + 1);
+    assert_eq!(fake.state().rejected, rejected, "the old token was sent");
+}
+
+/// Two signed-in sources on one url, each with the session file given, and an MCP server that holds
+/// a mail of both.
+fn two_sources(name: &str, sessions: [&str; 2]) -> (Fake, Scratch, Mcp) {
+    let fake = Fake::start();
+    let dir = Scratch::new(name);
+    let config: String = ["a", "b"]
+        .iter()
+        .zip(sessions)
+        .map(|(source, session)| {
+            let how = provider(&fake.url).replace("state/session.json", session);
+            format!(
+                "[[source]]\nkind = \"jmap\"\nname = \"{source}\"\nurl = \"{}\"\naccount = \"someone@example.org\"\n{how}\n",
+                fake.url
+            )
+        })
+        .collect();
+    std::fs::write(dir.0.join("cmlc.toml"), config).unwrap();
+    for source in ["a", "b"] {
+        let out = cmlc(&dir.0)
+            .args(["sign-in", "--source", source])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    let mut server = Mcp::start(&dir.0);
+    for source in ["a", "b"] {
+        let (failed, said) = server.ask("show", json!({"id": "m", "source": source}));
+        assert!(!failed, "{said}");
+    }
+    (fake, dir, server)
+}
+
+/// Asks for the mail of `source` and says how many renewals, refused requests and refused requests
+/// for its text that took.
+fn cost(fake: &Fake, server: &mut Mcp, source: &str) -> (bool, [u32; 3]) {
+    let count = || {
+        let state = fake.state();
+        [state.asked, state.rejected, state.rejected_texts]
+    };
+    let before = count();
+    let (failed, said) = server.ask("show", json!({"id": "m", "source": source}));
+    assert!(failed || said.contains("are you coming"), "{said}");
+    let after = count();
+    (failed, std::array::from_fn(|i| after[i] - before[i]))
+}
+
+#[test]
+fn each_session_file_has_its_one_renewal() {
+    let (fake, _dir, mut server) = two_sources("own-files", ["state/a.json", "state/b.json"]);
+    // tokens of both end: each source renews its own, once, after one refusal
+    fake.state().accepted.clear();
+    let (failed, [renewed, rejected, _]) = cost(&fake, &mut server, "a");
+    assert_eq!((failed, renewed, rejected), (false, 1, 1));
+    let (failed, [renewed, rejected, _]) = cost(&fake, &mut server, "b");
+    assert_eq!((failed, renewed, rejected), (false, 1, 1));
+    // the token ends as the text is asked for: refused once, renewed once
+    for source in ["a", "b"] {
+        fake.state().ends_at_text = true;
+        assert_eq!(
+            cost(&fake, &mut server, source),
+            (false, [1, 1, 1]),
+            "{source}"
+        );
+    }
+    fake.state().refuses = true;
+    for source in ["a", "b"] {
+        let (failed, [renewed, ..]) = cost(&fake, &mut server, source);
+        assert_eq!((failed, renewed), (true, 1), "{source}");
+    }
+}
+
+#[test]
+fn a_shared_session_file_has_one_renewal_for_both_sources() {
+    let (fake, _dir, mut server) = two_sources("shared-file", ["state/one.json", "state/one.json"]);
+    fake.state().accepted.clear();
+    let (failed, [renewed, rejected, _]) = cost(&fake, &mut server, "a");
+    assert_eq!((failed, renewed, rejected), (false, 1, 1));
+    // the other source connects with what that renewal gave
+    assert_eq!(cost(&fake, &mut server, "b"), (false, [0, 0, 0]));
+    fake.state().ends_at_text = true;
+    assert_eq!(cost(&fake, &mut server, "b"), (false, [1, 1, 1]));
+    assert_eq!(cost(&fake, &mut server, "a"), (false, [0, 0, 0]));
+}
+
+#[test]
+fn a_source_name_beginning_with_a_dash_is_a_command_that_runs() {
+    let fake = Fake::start();
+    let dir = Scratch::new("dash");
+    configure(&dir.0, &fake.url, &provider(&fake.url));
+    let path = dir.0.join("cmlc.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, config.replace("\"live\"", "\"-mail\"")).unwrap();
+    let (ok, said) = run(&dir.0, "folders");
+    assert!(!ok && said.contains(&advice(&dir.0, "-mail")), "{said}");
+    let out = cmlc(&dir.0)
+        .args(["sign-in", "--source=-mail"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
 }

@@ -22,6 +22,10 @@ fn file(session: Option<&Path>) -> cmll::Result<PathBuf> {
 pub struct Signed {
     pub session: Session,
     pub login: Login,
+    /// The session file, and what it held when `login` was taken from it: a login cannot be compared,
+    /// but every renewal, by this program or another, rewrites the file.
+    file: PathBuf,
+    seen: Vec<u8>,
     /// `login` has just been renewed after a refusal and the question is about to be asked again.
     pub renewed: bool,
 }
@@ -34,11 +38,15 @@ impl Signed {
         client: &str,
         session: Option<&Path>,
     ) -> cmll::Result<Signed> {
-        let session = Session::open(&file(session)?, url)?.only_for(issuer, client)?;
+        let file = file(session)?;
+        let session = Session::open(&file, url)?.only_for(issuer, client)?;
         let login = session.login()?;
+        let seen = std::fs::read(&file).unwrap_or_default();
         Ok(Signed {
             session,
             login,
+            file,
+            seen,
             renewed: false,
         })
     }
@@ -89,9 +97,18 @@ pub fn command(config: Option<&Path>, source: &str) -> String {
         format!(" --config {}", shell_word(path))
     });
     format!(
-        "cmlc sign-in{config} --source {}",
+        "cmlc sign-in{config} --source={}",
         shell_word(Path::new(source))
     )
+}
+
+impl Signed {
+    /// Takes `login` as the one to connect with; whether it may differ from the one before.
+    pub fn take(&mut self, login: Login) -> bool {
+        self.login = login;
+        let now = std::fs::read(&self.file).unwrap_or_default();
+        std::mem::replace(&mut self.seen, now) != self.seen
+    }
 }
 
 pub fn said(e: &Error, command: &str) -> String {

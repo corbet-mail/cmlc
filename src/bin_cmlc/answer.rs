@@ -53,13 +53,15 @@ pub fn instant(text: &str, now: Option<Instant>, zone: &TimeZone) -> Option<Inst
         .ok()?)
 }
 
-/// JSON as one line in which control, direction and line separator characters are written as `\uXXXX`:
-/// a text of others cannot steer the terminal or reorder what is read.
+/// One line in which control, direction and line separator characters are written as `\uXXXX`: a
+/// text of others cannot steer the terminal or reorder what is read. For JSON and for plain text
+/// (compact JSON holds no control character of its own, so none of its own is touched).
 pub fn printable(json: &str) -> String {
     let mut out = String::with_capacity(json.len());
     for c in json.chars() {
         match c {
-            '\u{7f}'..='\u{9f}'
+            '\0'..='\u{1f}'
+            | '\u{7f}'..='\u{9f}'
             | '\u{61c}'
             | '\u{200e}'
             | '\u{200f}'
@@ -441,11 +443,11 @@ impl Mail {
                     signed.renewed = false;
                     Ok(None)
                 }
-                // Without an open store the next connection is made with the login of now, not
-                // with an older one, whose refusal would renew nothing.
+                // A login that has been renewed meanwhile makes a new connection: the open one
+                // still sends the old token.
                 Some(signed) => signed.session.login().map(|login| {
-                    if !self.open.contains_key(&name) {
-                        signed.login = login;
+                    if signed.take(login) {
+                        self.open.remove(&name);
                     }
                     None
                 }),
@@ -522,7 +524,7 @@ impl Mail {
         };
         match signed.session.login_after_refusal(&signed.login) {
             Ok(login) => {
-                signed.login = login;
+                signed.take(login);
                 signed.renewed = true;
                 self.open.remove(&name);
                 Ok(true)
@@ -982,6 +984,11 @@ mod tests {
         assert!(at("2026-05-01", "2026-05-20T00:00:00Z").starts_with("2026-04-30T22:00:00"));
         // across the change of the clock a day is not 24 hours
         assert!(at("1d", "2026-03-29T12:00:00Z").starts_with("2026-03-28T13:00:00"));
+    }
+
+    #[test]
+    fn plain_text_cannot_steer_the_terminal() {
+        assert_eq!(printable("a\u{1b}[31m\r\nb"), "a\\u001b[31m\\u000d\\u000ab");
     }
 
     #[test]

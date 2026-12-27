@@ -25,4 +25,5 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
-jiff = "1"
+# With the zones built in, for systems that have none installed; theirs come first.
+jiff = { version = "1", features = ["tzdb-bundle-always"] }
