@@ -17,8 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
-# Paths for now, until cmlb is published.
-cmlb = { path = "../cmlb" }
+cmlb = { git = "https://git.corbet.ch/corbet-mail/cmlb.git", rev = "f528e19d183725c9eacfb1b9b42591f37bb13c9d" }
 cmll = { git = "https://git.corbet.ch/corbet-mail/cmll.git", rev = "4c554a55d944c9ae1801dbb67e089aa0adf92f19" }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
