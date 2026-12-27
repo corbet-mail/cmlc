@@ -352,7 +352,11 @@ fn new_answers_on_a_server() {
         dir,
         &["search", "--awaiting-reply", "--after", "2026-05-01"],
     );
-    assert_eq!(waiting["total"], 0);
+    assert_eq!(waiting["total"], 1);
+    assert_eq!(
+        waiting["items"][0]["untrusted"]["subject"],
+        "Re: Quote for the parts"
+    );
 
     let recipients = ask(dir, &["count", "--by", "recipient", "--folder", "sent"]);
     assert_eq!(recipients["messages"], 1);
