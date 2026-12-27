@@ -1328,6 +1328,71 @@ mod tests {
     }
 
     #[test]
+    fn a_day_as_before_holds_in_every_zone_and_accepts_lowercase_t() {
+        let utc = TimeZone::UTC;
+        for same in ["2026-05-02t11:00+02:00", "2026-05-02t09:00z"] {
+            let parsed = instant(same, None, &utc, false)
+                .unwrap_or_else(|| panic!("should parse {same}"));
+            assert!(parsed.to_string().starts_with("2026-05-02T09:00:00"));
+        }
+        let dates = [
+            "2026-01-15",
+            "2026-03-07",
+            "2026-03-08",
+            "2026-03-28",
+            "2026-03-29",
+            "2026-04-04",
+            "2026-07-15",
+            "2026-09-05",
+            "2026-10-25",
+            "2026-10-31",
+            "2026-11-01",
+            "2011-12-29",
+            "2011-12-30",
+        ];
+        let mut zones: Vec<TimeZone> = jiff::tz::db()
+            .available()
+            .filter_map(|name| TimeZone::get(name.as_str()).ok())
+            .collect();
+        zones.push(TimeZone::UTC);
+        for zone in &zones {
+            let name = zone.iana_name().unwrap_or("UTC");
+            for day_str in dates {
+                let day: jiff::civil::Date = day_str.parse().unwrap();
+                let start = instant(day_str, None, zone, false)
+                    .unwrap_or_else(|| panic!("{name} {day_str} start"));
+                let end = instant(day_str, None, zone, true)
+                    .unwrap_or_else(|| panic!("{name} {day_str} end"));
+                let local_date = |ms: i64| {
+                    jiff::Timestamp::from_millisecond(ms)
+                        .unwrap()
+                        .to_zoned_datetime(zone.clone())
+                        .date()
+                };
+                assert!(end.unix_ms() >= start.unix_ms(), "{name} {day_str}");
+                if end.unix_ms() > start.unix_ms() {
+                    assert!(
+                        local_date(end.unix_ms() - 1) <= day,
+                        "{name} {day_str}: end-1ms after day"
+                    );
+                    assert!(
+                        local_date(start.unix_ms()) >= day,
+                        "{name} {day_str}: start before day"
+                    );
+                }
+                assert!(
+                    local_date(end.unix_ms()) > day,
+                    "{name} {day_str}: end not after day"
+                );
+                assert!(
+                    local_date(start.unix_ms() - 1) < day,
+                    "{name} {day_str}: start-1ms not before day"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn plain_text_cannot_steer_the_terminal() {
         assert_eq!(printable("a\u{1b}[31m\r\nb"), "a\\u001b[31m\\u000d\\u000ab");
     }

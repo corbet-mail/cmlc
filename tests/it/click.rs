@@ -32,6 +32,7 @@ struct Mail {
     seen: bool,
     list: bool,
     auto: bool,
+    auto_header: Option<&'static str>,
     attachment: Option<&'static str>,
     text: String,
 }
@@ -41,12 +42,20 @@ struct Store {
     mail: Vec<Mail>,
     by_id: HashMap<String, usize>,
     threads: HashMap<String, Vec<String>>,
+    /// Extra folders beyond Inbox ("i") and Sent ("s").
+    extra_folders: Vec<(&'static str, &'static str, Option<&'static str>)>,
     /// The matches of a query, so that paging through them is quick.
     queried: HashMap<String, Vec<String>>,
     /// HTTP requests to the API.
     requests: usize,
+    /// `Email/query` calls.
+    query_calls: usize,
+    /// `Email/get` calls with an empty `ids` list.
+    empty_get_calls: usize,
     /// Messages handed out by `Email/get`.
     served: usize,
+    /// Simulate a server returning no ids past this offset even when total is higher.
+    drop_after_offset: Option<usize>,
 }
 
 impl Store {
@@ -89,6 +98,7 @@ impl Store {
             "to" => has(&m.to),
             "cc" | "bcc" => false,
             "text" => has(&m.subject) || has(&m.text),
+            "subject" => has(&m.subject),
             "notKeyword" => want != "$seen" || !m.seen,
             "hasAttachment" => m.attachment.is_some(),
             other => panic!("filter {other}"),
@@ -110,7 +120,9 @@ impl Store {
         if m.list {
             v["header:List-Id:asText"] = json!("<news.letters.example>");
         }
-        if m.auto {
+        if let Some(auto) = m.auto_header {
+            v["header:Auto-Submitted:asText"] = json!(auto);
+        } else if m.auto {
             v["header:Auto-Submitted:asText"] = json!("auto-replied");
         }
         if let Some(name) = m.attachment {
@@ -128,14 +140,21 @@ impl Store {
         let mut out = json!({"accountId": "a", "state": "s", "queryState": "s", "notFound": []});
         match name {
             "Mailbox/get" => {
-                out["list"] = [("i", "Inbox", "inbox"), ("s", "Sent", "sent")]
+                let mut list: Vec<Value> = [("i", "Inbox", Some("inbox")), ("s", "Sent", Some("sent"))]
+                    .into_iter()
+                    .chain(self.extra_folders.iter().copied())
                     .map(|(id, name, role)| {
                         json!({"id": id, "name": name, "role": role, "parentId": null,
                             "totalEmails": 1, "unreadEmails": 0})
                     })
-                    .into();
+                    .collect();
+                if let Some(props) = args["properties"].as_array() {
+                    let _ = props;
+                }
+                out["list"] = std::mem::take(&mut list).into();
             }
             "Email/query" => {
+                self.query_calls += 1;
                 let key = format!("{}{}", args["filter"], args["sort"]);
                 let found = self.queried.entry(key).or_insert_with(|| {
                     let mut found: Vec<&Mail> = self
@@ -150,22 +169,32 @@ impl Store {
                     found.iter().map(|m| m.id.clone()).collect()
                 });
                 let number = |k: &str| args[k].as_u64().unwrap_or(0) as usize;
+                let position = number("position");
                 out["total"] = json!(found.len());
-                out["position"] = json!(number("position"));
-                out["ids"] = found
-                    .iter()
-                    .skip(number("position"))
-                    .take(number("limit"))
-                    .map(|id| json!(id))
-                    .collect();
+                out["position"] = json!(position);
+                out["ids"] = if self
+                    .drop_after_offset
+                    .is_some_and(|cut| position >= cut)
+                {
+                    json!([])
+                } else {
+                    found
+                        .iter()
+                        .skip(position)
+                        .take(number("limit"))
+                        .map(|id| json!(id))
+                        .collect()
+                };
             }
             "Email/get" => {
+                let ids = args["ids"].as_array().unwrap();
+                if ids.is_empty() {
+                    self.empty_get_calls += 1;
+                }
                 let bodies = args["properties"]
                     .as_array()
                     .is_some_and(|p| p.iter().any(|p| p == "bodyValues"));
-                let list: Vec<Value> = args["ids"]
-                    .as_array()
-                    .unwrap()
+                let list: Vec<Value> = ids
                     .iter()
                     .filter_map(|id| self.by_id.get(id.as_str().unwrap()))
                     .map(|&n| self.email(&self.mail[n], bodies))
@@ -344,6 +373,10 @@ impl Server {
             });
         }
         recent(&mut store);
+        Server::start_with(store)
+    }
+
+    fn start_with(store: Store) -> Server {
         let store = Arc::new(Mutex::new(store));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -401,7 +434,10 @@ struct Mcp {
 
 impl Mcp {
     fn start(name: &str, old: usize) -> Mcp {
-        let server = Server::start(old);
+        Mcp::start_with(name, Server::start(old))
+    }
+
+    fn start_with(name: &str, server: Server) -> Mcp {
         let scratch = Scratch::new(name);
         configure(&scratch.0, &server.url, ME);
         let config = std::fs::read_to_string(scratch.0.join("cmlc.toml")).unwrap();
@@ -460,8 +496,20 @@ impl Mcp {
     /// Requests and messages handed out since the last call of this.
     fn cost(&self) -> (usize, usize) {
         let mut store = self.server.store.lock().unwrap();
+        store.query_calls = 0;
+        store.empty_get_calls = 0;
         (
             std::mem::take(&mut store.requests),
+            std::mem::take(&mut store.served),
+        )
+    }
+
+    fn counts(&self) -> (usize, usize, usize, usize) {
+        let mut store = self.server.store.lock().unwrap();
+        (
+            std::mem::take(&mut store.requests),
+            std::mem::take(&mut store.query_calls),
+            std::mem::take(&mut store.empty_get_calls),
             std::mem::take(&mut store.served),
         )
     }
@@ -684,4 +732,364 @@ fn a_chain_of_questions() {
         json!({"by": "recipient", "folder": "sent", "after": "2026"}),
     );
     assert_eq!(most["total"], 4);
+}
+
+#[test]
+fn awaiting_reply_ignores_auto_and_self_and_sees_all_replies() {
+    let mut store = Store {
+        extra_folders: vec![
+            ("a", "Archive", Some("archive")),
+            ("j", "Junk", Some("junk")),
+        ],
+        ..Store::default()
+    };
+    let sent = |to: &str, received: &str, subject: &str, auto_header: Option<&'static str>| Mail {
+        folder: "s",
+        from: ME.into(),
+        to: to.into(),
+        received: received.into(),
+        subject: subject.into(),
+        text: "Question?".into(),
+        seen: true,
+        auto_header,
+        ..Mail::default()
+    };
+    let incoming = |folder: &'static str,
+                    thread: String,
+                    from: &str,
+                    received: &str,
+                    subject: &str,
+                    in_reply_to: Option<String>,
+                    auto_header: Option<&'static str>| Mail {
+        folder,
+        thread,
+        from: from.into(),
+        to: ME.into(),
+        received: received.into(),
+        subject: subject.into(),
+        in_reply_to,
+        text: "Answer.".into(),
+        seen: true,
+        auto_header,
+        ..Mail::default()
+    };
+    // 1. Auto-replied outgoing mail in Sent must not appear in awaiting_reply.
+    store.put(sent(
+        "auto@example.org",
+        "2026-05-01T09:00:00Z",
+        "Out of office",
+        Some("auto-replied"),
+    ));
+    // 2. Answered from another address in the same thread without In-Reply-To.
+    store.put(sent(ANNA[1], "2026-05-02T09:00:00Z", "Roof repair", None));
+    let t_roof = store.mail.last().unwrap().thread.clone();
+    store.put(incoming(
+        "i",
+        t_roof,
+        ANNA[0],
+        "2026-05-03T09:00:00Z",
+        "Roof repair",
+        None,
+        None,
+    ));
+    // 3. Answered from another address in a different thread with Re: and no In-Reply-To.
+    store.put(sent(ANNA[1], "2026-05-04T09:00:00Z", "Garden gate", None));
+    store.put(incoming(
+        "i",
+        String::new(),
+        ANNA[0],
+        "2026-05-05T09:00:00Z",
+        "Re: Garden gate",
+        None,
+        None,
+    ));
+    // 4. Answered from another address in a different thread with changed subject and In-Reply-To.
+    store.put(sent(ANNA[1], "2026-05-06T09:00:00Z", "Window frame", None));
+    let mid_window = store.mail.last().unwrap().message_id.clone();
+    store.put(incoming(
+        "i",
+        String::new(),
+        ANNA[0],
+        "2026-05-07T09:00:00Z",
+        "Quick note",
+        Some(mid_window),
+        None,
+    ));
+    // 5. Reply without In-Reply-To in another thread.
+    store.put(sent("ben@example.org", "2026-05-08T09:00:00Z", "Proposal", None));
+    store.put(incoming(
+        "i",
+        String::new(),
+        "ben@example.org",
+        "2026-05-09T09:00:00Z",
+        "Re: Proposal",
+        None,
+        None,
+    ));
+    // 6. Reply filed in Archive.
+    store.put(sent("carl@example.org", "2026-05-10T09:00:00Z", "Contract", None));
+    let mid_contract = store.mail.last().unwrap().message_id.clone();
+    store.put(incoming(
+        "a",
+        String::new(),
+        "carl@example.org",
+        "2026-05-11T09:00:00Z",
+        "Signed copy",
+        Some(mid_contract),
+        None,
+    ));
+    // 7. Meeting reply with Auto-Submitted: auto-generated and no In-Reply-To.
+    store.put(sent(
+        "dora@example.org",
+        "2026-05-12T09:00:00Z",
+        "Invitation: Design review",
+        None,
+    ));
+    store.put(incoming(
+        "i",
+        String::new(),
+        "dora@example.org",
+        "2026-05-13T09:00:00Z",
+        "Accepted: Design review",
+        None,
+        Some("auto-generated"),
+    ));
+    // 8. Unanswered: only an auto-generated bounce arrived.
+    store.put(sent("eve@example.org", "2026-05-14T09:00:00Z", "Invoice 9", None));
+    let mid_inv = store.mail.last().unwrap().message_id.clone();
+    store.put(incoming(
+        "i",
+        String::new(),
+        "mailer@example.org",
+        "2026-05-14T09:05:00Z",
+        "Delivery notice",
+        Some(mid_inv),
+        Some("auto-generated"),
+    ));
+    // 9. Unanswered: only owner's own alias follow-up in same thread.
+    store.put(sent("finn@example.org", "2026-05-15T09:00:00Z", "Tiles", None));
+    let t_tiles = store.mail.last().unwrap().thread.clone();
+    store.put(Mail {
+        folder: "s",
+        thread: t_tiles,
+        from: "alias@example.org".into(),
+        to: "finn@example.org".into(),
+        received: "2026-05-16T09:00:00Z".into(),
+        subject: "Tiles follow-up".into(),
+        seen: true,
+        ..Mail::default()
+    });
+    // 10. Unanswered: reply landed in Junk.
+    store.put(sent("gina@example.org", "2026-05-17T09:00:00Z", "Quote", None));
+    let mid_quote = store.mail.last().unwrap().message_id.clone();
+    store.put(incoming(
+        "j",
+        String::new(),
+        "gina@example.org",
+        "2026-05-17T10:00:00Z",
+        "Re: Quote",
+        Some(mid_quote),
+        None,
+    ));
+
+    let mut mcp = Mcp::start_with("click-awaiting", Server::start_with(store));
+    let waiting = mcp.ask("search", json!({"awaiting_reply": true, "after": "30d"}));
+    assert_eq!(
+        subjects(&waiting),
+        ["Quote", "Tiles follow-up", "Tiles", "Invoice 9"]
+    );
+}
+
+#[test]
+fn counts_stay_consistent_across_pages_and_empty_page_stops() {
+    let mut mcp = Mcp::start("click-paging", FEW);
+    for (tool, args, items_key) in [
+        ("search", json!({"after": "30d", "limit": 2}), "items"),
+        (
+            "count",
+            json!({"by": "sender", "after": "30d", "limit": 2, "sort": "total"}),
+            "untrusted_groups",
+        ),
+        (
+            "count",
+            json!({"by": "recipient", "after": "30d", "limit": 2, "sort": "last"}),
+            "untrusted_groups",
+        ),
+        (
+            "count",
+            json!({"by": "year", "after": "30d", "limit": 1}),
+            "groups",
+        ),
+        (
+            "search",
+            json!({"awaiting_reply": true, "after": "30d", "limit": 1}),
+            "items",
+        ),
+        ("folders", json!({"limit": 1}), "folders"),
+    ] {
+        let mut offset = 0;
+        let mut total = None;
+        let mut messages = None;
+        let mut seen = 0usize;
+        loop {
+            let mut a = args.clone();
+            a["offset"] = json!(offset);
+            let page = mcp.ask(tool, a);
+            let t = page["total"].as_u64().unwrap() as usize;
+            match total {
+                None => total = Some(t),
+                Some(prev) => assert_eq!(prev, t, "{tool} {args}"),
+            }
+            if let Some(m) = page["messages"].as_u64() {
+                match messages {
+                    None => messages = Some(m),
+                    Some(prev) => assert_eq!(prev, m, "{tool} {args}"),
+                }
+            }
+            let got = page[items_key].as_array().unwrap().len();
+            assert!(got > 0, "{tool} {args} empty page at {offset}");
+            seen += got;
+            match page["next_offset"].as_u64() {
+                Some(next) => {
+                    assert!(next as usize > offset, "{tool} {args} stalled at {offset}");
+                    offset = next as usize;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(seen, total.unwrap(), "{tool} {args}");
+    }
+
+    // Empty page while offset < total must not repeat next_offset == offset.
+    let mut store = Store::default();
+    for i in 0..5 {
+        store.put(Mail {
+            folder: "i",
+            from: "a@example.org".into(),
+            to: ME.into(),
+            received: format!("2026-05-0{}T09:00:00Z", i + 1),
+            subject: format!("M{i}"),
+            seen: true,
+            ..Mail::default()
+        });
+    }
+    store.drop_after_offset = Some(2);
+    let mut mcp = Mcp::start_with("click-empty-page", Server::start_with(store));
+    let page = mcp.ask("search", json!({"offset": 2, "limit": 2}));
+    assert_eq!(page["items"].as_array().unwrap().len(), 0);
+    assert!(page.get("next_offset").is_none(), "{page}");
+}
+
+#[test]
+fn large_mailbox_keeps_requests_and_calls_minimal() {
+    let mut store = Store::default();
+    for i in 0..OLD {
+        store.put(Mail {
+            folder: "i",
+            from: format!("p{}@s{}.example", i % 997, i % 40),
+            to: ME.into(),
+            received: format!(
+                "{}-{:02}-{:02}T{:02}:{:02}:00Z",
+                2023 + i * 3 / OLD,
+                1 + i % 12,
+                1 + i % 28,
+                i % 24,
+                i % 60
+            ),
+            subject: format!("Order {i}"),
+            seen: true,
+            ..Mail::default()
+        });
+    }
+    // 600 recent mails: exceeds one JMAP page (500)
+    for i in 0..600 {
+        store.put(Mail {
+            folder: "i",
+            from: "chat@example.org".into(),
+            to: ME.into(),
+            received: format!(
+                "2026-05-{:02}T{:02}:{:02}:00Z",
+                1 + (i % 19),
+                (i / 20) % 24,
+                i % 60
+            ),
+            subject: format!("Chat {i}"),
+            text: "Could you confirm?".into(),
+            seen: true,
+            ..Mail::default()
+        });
+    }
+    store.put(Mail {
+        folder: "s",
+        from: ME.into(),
+        to: "recipient@example.org".into(),
+        received: "2026-05-10T09:00:00Z".into(),
+        subject: "Sent one".into(),
+        seen: true,
+        ..Mail::default()
+    });
+
+    let mut mcp = Mcp::start_with("click-requests", Server::start_with(store));
+    mcp.counts();
+    mcp.ask("folders", json!({}));
+    let (req, _, _, _) = mcp.counts();
+    assert_eq!(req, 1, "folders should take one Mailbox/get request");
+
+    mcp.ask("search", json!({"lists": "only", "after": "30d"}));
+    let (req, q_calls, empty_gets, served) = mcp.counts();
+    assert_eq!(empty_gets, 0, "no empty Email/get when nothing matches");
+    assert!(req <= 4 && q_calls <= 3 && served <= 610, "{req} {q_calls} {served}");
+
+    mcp.ask("questions", json!({"after": "30d", "no_lists": true}));
+    let (req, q_calls, empty_gets, served) = mcp.counts();
+    assert_eq!(empty_gets, 0);
+    assert!(
+        req <= 6 && q_calls <= 3 && served <= 1300,
+        "questions no_lists should scan once: req={req} q={q_calls} served={served}"
+    );
+
+    mcp.ask(
+        "count",
+        json!({"by": "recipient", "after": "30d", "folder": "sent"}),
+    );
+    let (req, q_calls, _, served) = mcp.counts();
+    assert_eq!(
+        (req, q_calls, served),
+        (2, 1, 1),
+        "count on 1 sent mail: 1 Mailbox/get + 1 Email/query+get"
+    );
+}
+
+#[test]
+fn descriptions_do_not_mislead() {
+    let mut mcp = Mcp::start("click-desc", FEW);
+    let tools = mcp.send("tools/list", json!({}));
+    let find = |name: &str| {
+        tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap()
+    };
+    let search = find("search");
+    let unanswered = search["inputSchema"]["properties"]["unanswered"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(!unanswered.contains("incoming mail"), "{unanswered}");
+    assert!(unanswered.contains("awaiting_reply"), "{unanswered}");
+    let own_only = search["inputSchema"]["properties"]["own_only"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(own_only.contains("max"), "{own_only}");
+    let before = search["inputSchema"]["properties"]["before"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(before.contains("month") && before.contains("year"), "{before}");
+    let show_desc = find("show")["description"].as_str().unwrap();
+    assert!(!show_desc.contains("all recipients"), "{show_desc}");
+    for tool in tools["tools"].as_array().unwrap() {
+        let said = tool["description"].as_str().unwrap();
+        assert!(said.matches(". ").count() <= 2, "{said}");
+    }
 }
