@@ -140,14 +140,15 @@ impl Store {
         let mut out = json!({"accountId": "a", "state": "s", "queryState": "s", "notFound": []});
         match name {
             "Mailbox/get" => {
-                let mut list: Vec<Value> = [("i", "Inbox", Some("inbox")), ("s", "Sent", Some("sent"))]
-                    .into_iter()
-                    .chain(self.extra_folders.iter().copied())
-                    .map(|(id, name, role)| {
-                        json!({"id": id, "name": name, "role": role, "parentId": null,
+                let mut list: Vec<Value> =
+                    [("i", "Inbox", Some("inbox")), ("s", "Sent", Some("sent"))]
+                        .into_iter()
+                        .chain(self.extra_folders.iter().copied())
+                        .map(|(id, name, role)| {
+                            json!({"id": id, "name": name, "role": role, "parentId": null,
                             "totalEmails": 1, "unreadEmails": 0})
-                    })
-                    .collect();
+                        })
+                        .collect();
                 if let Some(props) = args["properties"].as_array() {
                     let _ = props;
                 }
@@ -172,10 +173,7 @@ impl Store {
                 let position = number("position");
                 out["total"] = json!(found.len());
                 out["position"] = json!(position);
-                out["ids"] = if self
-                    .drop_after_offset
-                    .is_some_and(|cut| position >= cut)
-                {
+                out["ids"] = if self.drop_after_offset.is_some_and(|cut| position >= cut) {
                     json!([])
                 } else {
                     found
@@ -816,7 +814,12 @@ fn awaiting_reply_ignores_auto_and_self_and_sees_all_replies() {
         None,
     ));
     // 5. Reply without In-Reply-To in another thread.
-    store.put(sent("ben@example.org", "2026-05-08T09:00:00Z", "Proposal", None));
+    store.put(sent(
+        "ben@example.org",
+        "2026-05-08T09:00:00Z",
+        "Proposal",
+        None,
+    ));
     store.put(incoming(
         "i",
         String::new(),
@@ -827,7 +830,12 @@ fn awaiting_reply_ignores_auto_and_self_and_sees_all_replies() {
         None,
     ));
     // 6. Reply filed in Archive.
-    store.put(sent("carl@example.org", "2026-05-10T09:00:00Z", "Contract", None));
+    store.put(sent(
+        "carl@example.org",
+        "2026-05-10T09:00:00Z",
+        "Contract",
+        None,
+    ));
     let mid_contract = store.mail.last().unwrap().message_id.clone();
     store.put(incoming(
         "a",
@@ -855,7 +863,12 @@ fn awaiting_reply_ignores_auto_and_self_and_sees_all_replies() {
         Some("auto-generated"),
     ));
     // 8. Unanswered: only an auto-generated bounce arrived.
-    store.put(sent("eve@example.org", "2026-05-14T09:00:00Z", "Invoice 9", None));
+    store.put(sent(
+        "eve@example.org",
+        "2026-05-14T09:00:00Z",
+        "Invoice 9",
+        None,
+    ));
     let mid_inv = store.mail.last().unwrap().message_id.clone();
     store.put(incoming(
         "i",
@@ -867,7 +880,12 @@ fn awaiting_reply_ignores_auto_and_self_and_sees_all_replies() {
         Some("auto-generated"),
     ));
     // 9. Unanswered: only owner's own alias follow-up in same thread.
-    store.put(sent("finn@example.org", "2026-05-15T09:00:00Z", "Tiles", None));
+    store.put(sent(
+        "finn@example.org",
+        "2026-05-15T09:00:00Z",
+        "Tiles",
+        None,
+    ));
     let t_tiles = store.mail.last().unwrap().thread.clone();
     store.put(Mail {
         folder: "s",
@@ -880,7 +898,12 @@ fn awaiting_reply_ignores_auto_and_self_and_sees_all_replies() {
         ..Mail::default()
     });
     // 10. Unanswered: reply landed in Junk.
-    store.put(sent("gina@example.org", "2026-05-17T09:00:00Z", "Quote", None));
+    store.put(sent(
+        "gina@example.org",
+        "2026-05-17T09:00:00Z",
+        "Quote",
+        None,
+    ));
     let mid_quote = store.mail.last().unwrap().message_id.clone();
     store.put(incoming(
         "j",
@@ -1038,7 +1061,10 @@ fn large_mailbox_keeps_requests_and_calls_minimal() {
     mcp.ask("search", json!({"lists": "only", "after": "30d"}));
     let (req, q_calls, empty_gets, served) = mcp.counts();
     assert_eq!(empty_gets, 0, "no empty Email/get when nothing matches");
-    assert!(req <= 4 && q_calls <= 3 && served <= 610, "{req} {q_calls} {served}");
+    assert!(
+        req <= 4 && q_calls <= 3 && served <= 610,
+        "{req} {q_calls} {served}"
+    );
 
     mcp.ask("questions", json!({"after": "30d", "no_lists": true}));
     let (req, q_calls, empty_gets, served) = mcp.counts();
@@ -1085,7 +1111,10 @@ fn descriptions_do_not_mislead() {
     let before = search["inputSchema"]["properties"]["before"]["description"]
         .as_str()
         .unwrap();
-    assert!(before.contains("month") && before.contains("year"), "{before}");
+    assert!(
+        before.contains("month") && before.contains("year"),
+        "{before}"
+    );
     let show_desc = find("show")["description"].as_str().unwrap();
     assert!(!show_desc.contains("all recipients"), "{show_desc}");
     for tool in tools["tools"].as_array().unwrap() {

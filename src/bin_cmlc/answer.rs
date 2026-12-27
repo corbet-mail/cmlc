@@ -27,6 +27,36 @@ fn zoned(t: Instant, zone: &TimeZone) -> jiff::ZonedDateTime {
         .to_zoned_datetime(zone.clone())
 }
 
+fn day_boundary(day: jiff::civil::Date, zone: &TimeZone, end: bool) -> Option<Instant> {
+    let dt = day.to_datetime(jiff::civil::Time::midnight());
+    let ts = match zone.to_ambiguous_timestamp(dt).offset() {
+        jiff::tz::AmbiguousOffset::Unambiguous { offset } => offset.to_timestamp(dt).ok()?,
+        jiff::tz::AmbiguousOffset::Gap { after, .. } => {
+            let probe = after.to_timestamp(dt).ok()?;
+            zone.following(probe).next()?.timestamp()
+        }
+        jiff::tz::AmbiguousOffset::Fold { before, after } => {
+            if !end {
+                before.to_timestamp(dt).ok()?
+            } else {
+                let prev_day = day.yesterday().ok()?;
+                let after_ts = after.to_timestamp(dt).ok()?;
+                let prev_ms = after_ts.as_millisecond().checked_sub(1)?;
+                let prev_date = jiff::Timestamp::from_millisecond(prev_ms)
+                    .ok()?
+                    .to_zoned_datetime(zone.clone())
+                    .date();
+                if prev_date <= prev_day {
+                    after_ts
+                } else {
+                    before.to_timestamp(dt).ok()?
+                }
+            }
+        }
+    };
+    Instant::from_unix_ms(ts.as_millisecond()).ok()
+}
+
 /// An instant (RFC 3339, also to the minute and with the RFC 9557 zone in brackets); a day, month or year of the
 /// zone (`2026-05-01`, `2026-05`, `2026`); or with `now` a span back (`30d`, `8w`, `12m`, `2y`; months and years
 /// by the calendar). Of a day, month or year the beginning, or with `end` the beginning of the next one: as an
@@ -36,7 +66,7 @@ pub fn instant(text: &str, now: Option<Instant>, zone: &TimeZone, end: bool) -> 
     if let Ok(t) = Instant::parse(text) {
         return Some(t);
     }
-    if text.contains('T') {
+    if text.contains(['T', 't']) {
         let t: jiff::Timestamp = text.parse().ok()?;
         return from_ms(t.as_millisecond());
     }
@@ -71,11 +101,7 @@ pub fn instant(text: &str, now: Option<Instant>, zone: &TimeZone, end: bool) -> 
     if end {
         day = day.checked_add(step).ok()?;
     }
-    let at = day
-        .to_datetime(jiff::civil::Time::midnight())
-        .to_zoned_datetime(zone.clone())
-        .ok()?;
-    from_ms(at.timestamp().as_millisecond())
+    day_boundary(day, zone, end)
 }
 
 /// One line in which control, direction and line separator characters are written as `\uXXXX`: a
@@ -523,7 +549,9 @@ impl Scan {
         }
         if self.total > self.at {
             answer["not_scanned_after"] = json!(self.total - self.at);
-            answer["next_scan_from"] = json!(self.at);
+            if self.at > self.from {
+                answer["next_scan_from"] = json!(self.at);
+            }
         }
     }
 }
@@ -716,7 +744,9 @@ impl Mail {
             };
             self.open.insert(name.clone(), store);
         }
-        Ok((self.open.get_mut(&name).expect("opened"), view, head))
+        let store = self.open.get_mut(&name).expect("opened");
+        store.begin_question();
+        Ok((store, view, head))
     }
 
     /// What to say of a failed sign-in. One that has ended is forgotten, with the store made from it,
@@ -797,7 +827,7 @@ impl Mail {
             })
             .collect();
         answer["total"] = json!(all.len());
-        if offset + rows.len() < all.len() {
+        if !rows.is_empty() && offset + rows.len() < all.len() {
             answer["next_offset"] = json!(offset + rows.len());
         }
         answer["folders"] = json!(rows);
@@ -849,7 +879,7 @@ impl Mail {
                 r
             })
             .collect();
-        if offset + rows.len() < found.total {
+        if !rows.is_empty() && offset + rows.len() < found.total {
             answer["next_offset"] = json!(offset + rows.len());
         }
         answer["items"] = json!(rows);
@@ -886,13 +916,14 @@ impl Mail {
         describe(&mut answer, &query, view.headers_only, &zone);
         let scan = Scan::read(&mut **store, &query, from, |h| {
             let m = &h.message;
-            (lies_in(h, &sent) || m.from.iter().any(|c| address_of(c) == owner))
+            let from_addrs: Vec<String> = m.from.iter().map(address_of).collect();
+            (lies_in(h, &sent) || from_addrs.iter().any(|a| a == &owner))
                 && !lies_in(h, &drafts)
-                && m.to
-                    .iter()
-                    .chain(&m.cc)
-                    .chain(&m.bcc)
-                    .any(|c| address_of(c) != owner)
+                && m.automatic.is_none()
+                && m.to.iter().chain(&m.cc).chain(&m.bcc).any(|c| {
+                    let a = address_of(c);
+                    a != owner && !from_addrs.contains(&a)
+                })
         })?;
         scan.tell(&mut answer, a);
         let answered = store.answered_by_others(&scan.hits)?;
@@ -915,6 +946,9 @@ impl Mail {
             .zip(texts)
             .map(|(h, text)| {
                 let mut r = row(h, &folders, &zone);
+                if a.flag("preview") && !h.preview.is_empty() {
+                    r["untrusted"]["preview"] = json!(cut(&h.preview, 160));
+                }
                 if !h.undated {
                     let sent = zoned(h.message.received_at, &zone).date();
                     let days = sent.until((jiff::Unit::Day, now)).map(|s| s.get_days());
@@ -927,7 +961,7 @@ impl Mail {
             })
             .collect();
         answer["total"] = json!(waiting.len());
-        if offset + rows.len() < waiting.len() {
+        if !rows.is_empty() && offset + rows.len() < waiting.len() {
             answer["next_offset"] = json!(offset + rows.len());
         }
         answer["items"] = json!(rows);
@@ -1022,17 +1056,14 @@ impl Mail {
             }
             rows.push(r);
         }
-        answer["total"] = json!(rows.len());
-        answer["in_scanned"] = json!(rows.len());
-        if offset + limit < rows.len() {
-            answer["next_offset"] = json!(offset + limit);
+        let total = rows.len();
+        answer["total"] = json!(total);
+        answer["in_scanned"] = json!(total);
+        let items: Vec<Value> = rows.into_iter().skip(offset).take(limit).collect();
+        if !items.is_empty() && offset + items.len() < total {
+            answer["next_offset"] = json!(offset + items.len());
         }
-        answer["items"] = json!(
-            rows.into_iter()
-                .skip(offset)
-                .take(limit)
-                .collect::<Vec<_>>()
-        );
+        answer["items"] = json!(items);
         Ok(answer)
     }
 
@@ -1076,25 +1107,25 @@ impl Mail {
         if counted.looked_at > 0 {
             answer["looked_at"] = json!(counted.looked_at);
         }
-        answer["total"] = json!(groups.len());
-        if offset + limit < groups.len() {
-            answer["next_offset"] = json!(offset + limit);
-        }
+        let total = groups.len();
+        answer["total"] = json!(total);
         // senders, recipients and folder names are words of others
         let key = if timed { "groups" } else { "untrusted_groups" };
         let time = |t: Option<Instant>| t.map(|t| minute(t, &zone));
-        answer[key] = json!(
-            groups
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .map(
-                    |g| json!({"key": g.key, "total": g.total, "unread": g.unread,
+        let items: Vec<Value> = groups
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|g| {
+                json!({"key": g.key, "total": g.total, "unread": g.unread,
                     "answered": g.answered, "list": g.list,
                     "first": time(g.first), "last": time(g.last)})
-                )
-                .collect::<Vec<_>>()
-        );
+            })
+            .collect();
+        if !items.is_empty() && offset + items.len() < total {
+            answer["next_offset"] = json!(offset + items.len());
+        }
+        answer[key] = json!(items);
         Ok(answer)
     }
 
@@ -1331,8 +1362,8 @@ mod tests {
     fn a_day_as_before_holds_in_every_zone_and_accepts_lowercase_t() {
         let utc = TimeZone::UTC;
         for same in ["2026-05-02t11:00+02:00", "2026-05-02t09:00z"] {
-            let parsed = instant(same, None, &utc, false)
-                .unwrap_or_else(|| panic!("should parse {same}"));
+            let parsed =
+                instant(same, None, &utc, false).unwrap_or_else(|| panic!("should parse {same}"));
             assert!(parsed.to_string().starts_with("2026-05-02T09:00:00"));
         }
         let dates = [

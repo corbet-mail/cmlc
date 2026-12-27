@@ -29,10 +29,10 @@ fn tools() -> Value {
                 "from": people("sender: words of address or name, or a domain; one or a list"),
                 "to": people("the same for To/Cc/Bcc"),
                 "folder": text("role (inbox, sent) or path from `folders`"),
-                "after": text("day, instant, or span back: 30d 8w 12m 2y"),
-                "before": text("same forms; a day is included"),
+                "after": text("day, month, year, instant, or span back: 30d 8w 12m 2y"),
+                "before": text("same forms; a day, month or year is included"),
                 "unread": flag("only unread"),
-                "unanswered": flag("incoming mail not marked answered; for your mail without a reply use `search` with `awaiting_reply`"),
+                "unanswered": flag("mail not marked answered (does not exclude sent); for your mail without a reply use `search` with `awaiting_reply`"),
                 "attachment": flag("only with attachment"),
                 "lists": one_of(&["only", "without"], "mailing list mail"),
                 "no_lists": flag("the same as lists = without"),
@@ -54,7 +54,7 @@ fn tools() -> Value {
     let family = one_of(&["cml"], "as in an `open` object");
     let kind = one_of(&["message"], "as in an `open` object");
     let max = number("characters of each text, up to 4000");
-    let own = flag("leave out quoted and forwarded lines");
+    let own = flag("leave out quoted and forwarded lines; sets `max` to 4000 if omitted");
     let page = number("`next_offset` of the page before");
     let limit = number("how many in the answer");
     json!([
@@ -92,7 +92,7 @@ fn tools() -> Value {
         ),
         tool(
             "show",
-            "One message with all recipients, attachment names and its text up to `max` (4000) characters; go on with `offset`. `hidden_text` is in the mail but a person does not see it.",
+            "One message with To, Cc, Bcc (up to 20 each), attachment names and its text up to `max` (4000) characters; go on with `offset`. `hidden_text` is in the mail but a person does not see it.",
             false,
             json!({"id": id, "family": family, "kind": kind, "own_only": own,
                    "offset": number("where in the text to go on"),

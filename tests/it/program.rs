@@ -329,3 +329,45 @@ fn one_message_is_counted_in_full() {
     let folders = ask(dir, &["folders"]);
     assert!(folders["folders"][0]["untrusted"]["folder"].is_string());
 }
+
+#[test]
+fn new_answers_on_a_server() {
+    let Some(t) = tools("new_answers_on_a_server") else {
+        return;
+    };
+    let server = Server::start(&t, "");
+    let client = server.client("one");
+    let account = client.account(contract::OWNER).unwrap();
+    crate::fill::fill(&client, &account);
+    let scratch = Scratch::new("click-stalwart");
+    let dir = &scratch.0;
+    configure(dir, &server.url(), contract::OWNER);
+
+    let both = ask(dir, &["search", "--with", "ada@supplier.test"]);
+    assert_eq!(both["total"], 3);
+    let thread = both["items"][0]["thread"].as_str().unwrap();
+    assert_eq!(ask(dir, &["thread", "--thread", thread])["total"], 2);
+
+    let waiting = ask(
+        dir,
+        &["search", "--awaiting-reply", "--after", "2026-05-01"],
+    );
+    assert_eq!(waiting["total"], 0);
+
+    let recipients = ask(dir, &["count", "--by", "recipient", "--folder", "sent"]);
+    assert_eq!(recipients["messages"], 1);
+    assert_eq!(
+        recipients["untrusted_groups"][0]["key"],
+        "ada@supplier.test"
+    );
+
+    let inclusive = ask(
+        dir,
+        &["search", "--after", "2026-05-02", "--before", "2026-05-02"],
+    );
+    assert_eq!(inclusive["total"], 1);
+    assert_eq!(
+        inclusive["items"][0]["untrusted"]["subject"],
+        "Quote for the parts"
+    );
+}
