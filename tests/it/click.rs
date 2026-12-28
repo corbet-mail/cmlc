@@ -1454,12 +1454,30 @@ fn awaiting_reply_everywhere_includes_archived_sent_mail() {
         seen: true,
         ..Mail::default()
     });
+    // a second address of the owner, known only from the sent folder
+    for (folder, to, day, subject) in [
+        ("s", "erin@example.org", 5, "Alias in Sent"),
+        ("a", "frank@example.org", 6, "Alias in Archive"),
+    ] {
+        store.put(Mail {
+            folder,
+            from: "desk@example.net".into(),
+            to: to.into(),
+            received: format!("2026-05-0{day}T09:00:00Z"),
+            subject: subject.into(),
+            seen: true,
+            ..Mail::default()
+        });
+    }
     let mut mcp = Mcp::start_with("click-awaiting-everywhere", Server::start_with(store));
     let waiting = mcp.ask(
         "search",
         json!({"awaiting_reply": true, "everywhere": true}),
     );
-    assert_eq!(subjects(&waiting), ["In Archive", "In Sent"]);
+    assert_eq!(
+        subjects(&waiting),
+        ["Alias in Archive", "Alias in Sent", "In Archive", "In Sent"]
+    );
 }
 
 #[test]

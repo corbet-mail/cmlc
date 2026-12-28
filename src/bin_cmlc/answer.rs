@@ -943,10 +943,27 @@ impl Mail {
         let owner = view.account.to_lowercase();
         let sent = with_role(&folders, &[FolderRole::Sent]);
         let drafts = with_role(&folders, &[FolderRole::Drafts]);
-        // only the mail asked about is read: sent, or with everywhere / no sent folder what carries the owner's address
+        // The owner may write from more than one address: whatever the sent folder was sent from is theirs.
+        let mut own = vec![owner.clone()];
+        if query.folder.is_none() && query.everywhere && !sent.is_empty() {
+            let in_sent = Query {
+                folder: Some("sent".into()),
+                ..Query::default()
+            };
+            let senders = store.count(&in_sent, Group::Sender)?.groups;
+            own.extend(
+                senders
+                    .into_iter()
+                    .map(|g| g.key)
+                    .filter(|g| g.contains('@')),
+            );
+            own.sort();
+            own.dedup();
+        }
+        // only the mail asked about is read: sent, or with everywhere / no sent folder what carries an address of the owner
         if query.folder.is_none() {
             match sent.is_empty() || query.everywhere {
-                true => query.from = vec![owner.clone()],
+                true => query.from = own.clone(),
                 false => query.folder = Some("sent".into()),
             }
         }
@@ -954,7 +971,7 @@ impl Mail {
         let scan = Scan::read(&mut **store, &query, from, |h| {
             let m = &h.message;
             let from_addrs: Vec<String> = m.from.iter().map(address_of).collect();
-            (lies_in(h, &sent) || from_addrs.iter().any(|a| a == &owner))
+            (lies_in(h, &sent) || from_addrs.iter().any(|a| own.contains(a)))
                 && !lies_in(h, &drafts)
                 && !m.flags.iter().any(|f| f.known() == Some(&Flag::Draft))
                 && m.automatic.is_none()
