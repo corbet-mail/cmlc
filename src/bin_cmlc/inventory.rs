@@ -6,11 +6,64 @@
 //! were kept.
 
 use cmlb::*;
-use rusqlite::{Connection, OpenFlags};
-use std::collections::HashMap;
+use rusqlite::{Connection, OpenFlags, types::ValueRef};
+use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::result::Result;
+
+pub struct Inventory {
+    pub store: Memory,
+    pub has_automatic: bool,
+}
+
+fn parse_automatic(
+    auto_submitted: ValueRef<'_>,
+    automatic: ValueRef<'_>,
+    precedence: ValueRef<'_>,
+) -> Option<Automatic> {
+    let from_auto_submitted = match auto_submitted {
+        ValueRef::Text(bytes) => {
+            let s = std::str::from_utf8(bytes).ok()?.trim().to_ascii_lowercase();
+            if s.starts_with("auto-generated") {
+                Some(Automatic::Generated)
+            } else if s.starts_with("auto-replied") {
+                Some(Automatic::Replied)
+            } else {
+                None
+            }
+        }
+        ValueRef::Integer(n) if n != 0 => Some(Automatic::Replied),
+        _ => None,
+    };
+    if from_auto_submitted.is_some() {
+        return from_auto_submitted;
+    }
+    let from_automatic = match automatic {
+        ValueRef::Text(bytes) => {
+            let s = std::str::from_utf8(bytes).ok()?.trim().to_ascii_lowercase();
+            match s.as_str() {
+                "auto-generated" | "generated" => Some(Automatic::Generated),
+                "auto-replied" | "replied" => Some(Automatic::Replied),
+                "bulk" => Some(Automatic::Bulk),
+                _ => None,
+            }
+        }
+        ValueRef::Integer(n) if n != 0 => Some(Automatic::Replied),
+        _ => None,
+    };
+    if from_automatic.is_some() {
+        return from_automatic;
+    }
+    match precedence {
+        ValueRef::Text(bytes)
+            if std::str::from_utf8(bytes).is_ok_and(|s| s.trim().eq_ignore_ascii_case("bulk")) =>
+        {
+            Some(Automatic::Bulk)
+        }
+        _ => None,
+    }
+}
 
 fn sql(_: rusqlite::Error) -> String {
     "the inventory cannot be read (is it a file of cmli survey?)".into()
@@ -70,7 +123,7 @@ fn role(word: &str) -> Option<FolderRole> {
 }
 
 /// `name` names the source in every id of a folder; `account` is whose mail it was.
-pub fn read(account: &str, path: &Path) -> Result<Memory, String> {
+pub fn read(account: &str, path: &Path) -> Result<Inventory, String> {
     let db = open(path)?;
     let owner = stable_id("mailbox", account, "").to_string();
     let owner = serde_json::from_value(serde_json::json!({"mailbox": owner})).expect("an id");
@@ -142,17 +195,23 @@ pub fn read(account: &str, path: &Path) -> Result<Memory, String> {
             .push(correspondent(None, &address));
     }
 
-    let has_subject: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'subject'",
-            [],
-            |r| r.get(0),
-        )
+    let mut cols = HashSet::new();
+    let mut st = db
+        .prepare("SELECT name FROM pragma_table_info('messages')")
         .map_err(sql)?;
-    let subject = if has_subject > 0 { "subject" } else { "NULL" };
+    let mut rows = st.query([]).map_err(sql)?;
+    while let Some(row) = rows.next().map_err(sql)? {
+        cols.insert(row.get::<_, String>(0).map_err(sql)?);
+    }
+    let col = |name: &'static str| if cols.contains(name) { name } else { "NULL" };
+    let has_automatic = cols.contains("auto_submitted") || cols.contains("automatic");
     let query = format!(
         "SELECT id, folder, size, received, seen, flags, message_id, in_reply_to, thread, from_addr, \
-         list_id, list_unsub, {subject} FROM messages"
+         list_id, list_unsub, {}, {}, {}, {} FROM messages",
+        col("subject"),
+        col("auto_submitted"),
+        col("automatic"),
+        col("precedence"),
     );
     let mut st = db.prepare(&query).map_err(sql)?;
     let mut rows = st.query([]).map_err(sql)?;
@@ -190,6 +249,14 @@ pub fn read(account: &str, path: &Path) -> Result<Memory, String> {
         if flags.contains("\\Answered") {
             marks.push(Flag::Answered);
         }
+        if flags.contains("\\Draft") {
+            marks.push(Flag::Draft);
+        }
+        let automatic = parse_automatic(
+            row.get_ref(13).map_err(sql)?,
+            row.get_ref(14).map_err(sql)?,
+            row.get_ref(15).map_err(sql)?,
+        );
         let list_id: Option<String> = row.get(10).map_err(sql)?;
         let unsubscribe: bool = row.get(11).map_err(sql)?;
         let [to, cc, bcc] = recipients.remove(&id).unwrap_or_default();
@@ -223,7 +290,7 @@ pub fn read(account: &str, path: &Path) -> Result<Memory, String> {
                 list_id,
                 unsubscribe,
             }),
-            automatic: None,
+            automatic: automatic.map(Into::into),
             in_reply_to: row.get(7).map_err(sql)?,
             attachments: vec![],
         };
@@ -236,5 +303,8 @@ pub fn read(account: &str, path: &Path) -> Result<Memory, String> {
             undated: known.is_none(),
         });
     }
-    Ok(Memory::new(folders, mail))
+    Ok(Inventory {
+        store: Memory::new(folders, mail),
+        has_automatic,
+    })
 }

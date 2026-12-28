@@ -375,3 +375,82 @@ fn new_answers_on_a_server() {
         "Quote for the parts"
     );
 }
+
+#[test]
+fn old_search_does_not_combine_words_across_recipients() {
+    let scratch = Scratch::new("old-recipients");
+    let dir = &scratch.0;
+    configure(dir, "http://127.0.0.1:1", contract::OWNER);
+    let path = dir.join("old.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE folders(id INTEGER PRIMARY KEY, name TEXT, role TEXT, sent INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE messages(id INTEGER PRIMARY KEY, folder INTEGER, size INTEGER, received INTEGER,
+           seen INTEGER, flags TEXT, message_id TEXT, in_reply_to TEXT, thread TEXT, from_addr TEXT,
+           list_id TEXT, list_unsub INTEGER, subject TEXT);
+         CREATE TABLE recipients(message INTEGER, field TEXT, address TEXT);
+         CREATE TABLE labels(message INTEGER, label TEXT);
+         INSERT INTO folders VALUES (1,'INBOX','inbox',0);
+         INSERT INTO messages VALUES (1,1,100,1777626000,1,'','m1@example.org',NULL,'t1','sender@example.org',NULL,0,'Hi');
+         INSERT INTO recipients VALUES (1,'to','ada@work.example'),(1,'to','bob@home.example');
+         PRAGMA user_version = 1;",
+    )
+    .unwrap();
+    drop(db);
+    let found = ask(
+        dir,
+        &["--source", "old", "search", "--with", "ada@home.example"],
+    );
+    assert_eq!(found["total"], 0);
+}
+
+#[test]
+fn old_awaiting_reply_ignores_out_of_office_and_refuses_without_auto_column() {
+    let scratch = Scratch::new("old-ooo");
+    let dir = &scratch.0;
+    configure(dir, "http://127.0.0.1:1", contract::OWNER);
+
+    // Inventory with auto_submitted header column: OOO must not count as an answer.
+    let db = rusqlite::Connection::open(dir.join("old.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE folders(id INTEGER PRIMARY KEY, name TEXT, role TEXT, sent INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE messages(id INTEGER PRIMARY KEY, folder INTEGER, size INTEGER, received INTEGER,
+           seen INTEGER, flags TEXT, message_id TEXT, in_reply_to TEXT, thread TEXT, from_addr TEXT,
+           list_id TEXT, list_unsub INTEGER, subject TEXT, auto_submitted TEXT);
+         CREATE TABLE recipients(message INTEGER, field TEXT, address TEXT);
+         CREATE TABLE labels(message INTEGER, label TEXT);
+         INSERT INTO folders VALUES (1,'INBOX','inbox',0),(2,'Sent','sent',1);
+         INSERT INTO messages VALUES (1,2,100,1777626000,1,'','s1@example.org',NULL,'t1','one@example.test',NULL,0,'Quote',NULL);
+         INSERT INTO recipients VALUES (1,'to','alice@example.org');
+         INSERT INTO messages VALUES (2,1,100,1777629600,1,'','r1@example.org','s1@example.org','t1','alice@example.org',NULL,0,'Out of office','auto-replied');
+         INSERT INTO recipients VALUES (2,'to','one@example.test');
+         PRAGMA user_version = 1;",
+    )
+    .unwrap();
+    drop(db);
+    let waiting = ask(dir, &["--source", "old", "search", "--awaiting-reply"]);
+    assert_eq!(waiting["total"], 1);
+    assert_eq!(waiting["items"][0]["untrusted"]["subject"], "Quote");
+
+    // Inventory without auto_submitted/automatic column: must fail loudly.
+    std::fs::remove_file(dir.join("old.sqlite")).unwrap();
+    let db = rusqlite::Connection::open(dir.join("old.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE folders(id INTEGER PRIMARY KEY, name TEXT, role TEXT, sent INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE messages(id INTEGER PRIMARY KEY, folder INTEGER, size INTEGER, received INTEGER,
+           seen INTEGER, flags TEXT, message_id TEXT, in_reply_to TEXT, thread TEXT, from_addr TEXT,
+           list_id TEXT, list_unsub INTEGER, subject TEXT);
+         CREATE TABLE recipients(message INTEGER, field TEXT, address TEXT);
+         CREATE TABLE labels(message INTEGER, label TEXT);
+         INSERT INTO folders VALUES (1,'INBOX','inbox',0),(2,'Sent','sent',1);
+         INSERT INTO messages VALUES (1,2,100,1777626000,1,'','s1@example.org',NULL,'t1','one@example.test',NULL,0,'Quote');
+         INSERT INTO recipients VALUES (1,'to','alice@example.org');
+         INSERT INTO messages VALUES (2,1,100,1777629600,1,'','r1@example.org','s1@example.org','t1','alice@example.org',NULL,0,'Out of office');
+         INSERT INTO recipients VALUES (2,'to','one@example.test');
+         PRAGMA user_version = 1;",
+    )
+    .unwrap();
+    drop(db);
+    let (ok, said) = cmlc(dir, &["--source", "old", "search", "--awaiting-reply"]);
+    assert!(!ok, "expected failure without auto column, got: {said}");
+}

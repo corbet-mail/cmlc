@@ -27,7 +27,7 @@ fn zoned(t: Instant, zone: &TimeZone) -> jiff::ZonedDateTime {
         .to_zoned_datetime(zone.clone())
 }
 
-fn day_boundary(day: jiff::civil::Date, zone: &TimeZone, end: bool) -> Option<Instant> {
+fn day_boundary(day: jiff::civil::Date, zone: &TimeZone) -> Option<Instant> {
     let dt = day.to_datetime(jiff::civil::Time::midnight());
     let ts = match zone.to_ambiguous_timestamp(dt).offset() {
         jiff::tz::AmbiguousOffset::Unambiguous { offset } => offset.to_timestamp(dt).ok()?,
@@ -36,21 +36,11 @@ fn day_boundary(day: jiff::civil::Date, zone: &TimeZone, end: bool) -> Option<In
             zone.following(probe).next()?.timestamp()
         }
         jiff::tz::AmbiguousOffset::Fold { before, after } => {
-            if !end {
-                before.to_timestamp(dt).ok()?
+            let before_ts = before.to_timestamp(dt).ok()?;
+            if before_ts.to_zoned_datetime(zone.clone()).date() >= day {
+                before_ts
             } else {
-                let prev_day = day.yesterday().ok()?;
-                let after_ts = after.to_timestamp(dt).ok()?;
-                let prev_ms = after_ts.as_millisecond().checked_sub(1)?;
-                let prev_date = jiff::Timestamp::from_millisecond(prev_ms)
-                    .ok()?
-                    .to_zoned_datetime(zone.clone())
-                    .date();
-                if prev_date <= prev_day {
-                    after_ts
-                } else {
-                    before.to_timestamp(dt).ok()?
-                }
+                after.to_timestamp(dt).ok()?
             }
         }
     };
@@ -101,7 +91,7 @@ pub fn instant(text: &str, now: Option<Instant>, zone: &TimeZone, end: bool) -> 
     if end {
         day = day.checked_add(step).ok()?;
     }
-    day_boundary(day, zone, end)
+    day_boundary(day, zone)
 }
 
 /// One line in which control, direction and line separator characters are written as `\uXXXX`: a
@@ -158,6 +148,7 @@ impl Args<'_> {
 pub struct Mail {
     sources: Vec<SourceConfig>,
     open: HashMap<String, Box<dyn MailStore>>,
+    inventory_automatic: HashMap<String, bool>,
     /// The sign-ins of the sources that have one, by name.
     signed: HashMap<String, Signed>,
     fixed_now: Option<Instant>,
@@ -186,6 +177,24 @@ fn who(c: &Correspondent) -> String {
 /// A time to the minute with the offset, in the zone.
 fn minute(t: Instant, zone: &TimeZone) -> String {
     zoned(t, zone).strftime("%Y-%m-%dT%H:%M%:z").to_string()
+}
+
+/// A query bound formatted precisely enough to round-trip without losing sub-minute precision.
+fn bound(t: Instant, zone: &TimeZone) -> String {
+    let z = zoned(t, zone);
+    let ms = t.unix_ms().rem_euclid(1000);
+    if ms != 0 {
+        format!(
+            "{}.{:03}{}",
+            z.strftime("%Y-%m-%dT%H:%M:%S"),
+            ms,
+            z.strftime("%:z")
+        )
+    } else if z.second() != 0 {
+        z.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()
+    } else {
+        z.strftime("%Y-%m-%dT%H:%M%:z").to_string()
+    }
 }
 
 /// The folder paths a message is in.
@@ -452,7 +461,7 @@ pub fn questions_in(text: &str) -> Asked {
 fn describe(answer: &mut Value, q: &Query, headers_only: bool, zone: &TimeZone) {
     for (key, at) in [("after", q.after), ("before", q.before)] {
         if let Some(at) = at {
-            answer[key] = json!(minute(at, zone));
+            answer[key] = json!(bound(at, zone));
         }
     }
     if !q.everywhere && q.folder.is_none() {
@@ -586,6 +595,7 @@ impl Mail {
             zone,
             sources,
             open: HashMap::new(),
+            inventory_automatic: HashMap::new(),
             signed: HashMap::new(),
             fixed_now,
         }
@@ -669,14 +679,20 @@ impl Mail {
             head["other_sources"] = json!(others);
         }
         let name = self.sources[at].name().to_owned();
-        let view = match &self.sources[at] {
+        let mut view = match &self.sources[at] {
             SourceConfig::Jmap { account, .. } => SourceConfigView {
                 account: account.clone(),
                 headers_only: false,
+                has_automatic: true,
             },
             SourceConfig::Inventory { .. } => SourceConfigView {
                 account: self.account(),
                 headers_only: true,
+                has_automatic: self
+                    .inventory_automatic
+                    .get(&name)
+                    .copied()
+                    .unwrap_or(false),
             },
         };
         if view.headers_only {
@@ -739,7 +755,11 @@ impl Mail {
                     Box::new(Jmap::connect(&login, account)?)
                 }
                 SourceConfig::Inventory { path, .. } => {
-                    Box::new(inventory::read(&view.account, path)?)
+                    let inv = inventory::read(&view.account, path)?;
+                    self.inventory_automatic
+                        .insert(name.clone(), inv.has_automatic);
+                    view.has_automatic = inv.has_automatic;
+                    Box::new(inv.store)
                 }
             };
             self.open.insert(name.clone(), store);
@@ -812,7 +832,16 @@ impl Mail {
             a.number("limit", 200)?.clamp(1, 1000),
         );
         let (store, _, mut answer) = self.source(a)?;
-        let all = store.folders()?;
+        let mut all = store.folders()?;
+        all.sort_by(|a, b| {
+            let ap = path_text(&a.folder.path);
+            let bp = path_text(&b.folder.path);
+            (ap.to_lowercase(), ap, a.folder.id.to_string()).cmp(&(
+                bp.to_lowercase(),
+                bp,
+                b.folder.id.to_string(),
+            ))
+        });
         let rows: Vec<Value> = all
             .iter()
             .skip(offset)
@@ -902,6 +931,12 @@ impl Mail {
         let now = zoned(self.now(), &zone).date();
         let (store, view, mut answer) = self.source(a)?;
         view.check(&query)?;
+        if !view.has_automatic {
+            return Err(
+                "this inventory holds no automatic-reply header and cannot answer `awaiting_reply`; give a server source in `source`"
+                    .into(),
+            );
+        }
         let folders = store.folders()?;
         let owner = view.account.to_lowercase();
         let sent = with_role(&folders, &[FolderRole::Sent]);
@@ -919,6 +954,7 @@ impl Mail {
             let from_addrs: Vec<String> = m.from.iter().map(address_of).collect();
             (lies_in(h, &sent) || from_addrs.iter().any(|a| a == &owner))
                 && !lies_in(h, &drafts)
+                && !m.flags.iter().any(|f| f.known() == Some(&Flag::Draft))
                 && m.automatic.is_none()
                 && m.to.iter().chain(&m.cc).chain(&m.bcc).any(|c| {
                     let a = address_of(c);
@@ -1251,6 +1287,7 @@ impl Mail {
 struct SourceConfigView {
     account: String,
     headers_only: bool,
+    has_automatic: bool,
 }
 
 impl SourceConfigView {
@@ -1378,6 +1415,8 @@ mod tests {
             "2026-10-25",
             "2026-10-31",
             "2026-11-01",
+            "2009-10-31",
+            "2009-11-01",
             "2011-12-29",
             "2011-12-30",
         ];
