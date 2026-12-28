@@ -25,6 +25,8 @@ struct Mail {
     folder: &'static str,
     from: String,
     to: String,
+    cc: String,
+    bcc: String,
     received: String,
     subject: String,
     message_id: String,
@@ -104,7 +106,8 @@ impl Store {
             "before" => m.received.as_str() < want.as_str().unwrap(),
             "from" => has(&m.from),
             "to" => has(&m.to),
-            "cc" | "bcc" => false,
+            "cc" => has(&m.cc),
+            "bcc" => has(&m.bcc),
             "text" => has(&m.subject) || has(&m.text),
             "subject" => has(&m.subject),
             "notKeyword" => want != "$seen" || !m.seen,
@@ -118,6 +121,12 @@ impl Store {
             "keywords": {}, "messageId": [m.message_id], "from": [{"email": m.from}],
             "to": [{"email": m.to}], "receivedAt": m.received, "subject": m.subject, "size": 100,
             "preview": m.text, "hasAttachment": m.attachment.is_some(), "attachments": []});
+        if !m.cc.is_empty() {
+            v["cc"] = json!([{"email": m.cc}]);
+        }
+        if !m.bcc.is_empty() {
+            v["bcc"] = json!([{"email": m.bcc}]);
+        }
         if m.seen {
             v["keywords"]["$seen"] = json!(true);
         }
@@ -1400,4 +1409,94 @@ fn st_johns_day_before_excludes_nov_1_ndt() {
         json!({"after": "2009-10-31", "before": "2009-10-31"}),
     );
     assert_eq!(subjects(&found), ["On Oct 31"]);
+}
+
+#[test]
+fn awaiting_reply_everywhere_includes_archived_sent_mail() {
+    let mut store = Store {
+        extra_folders: vec![("a", "Archive", Some("archive"))],
+        ..Store::default()
+    };
+    store.put(Mail {
+        folder: "s",
+        from: ME.into(),
+        to: "alice@example.org".into(),
+        received: "2026-05-01T09:00:00Z".into(),
+        subject: "In Sent".into(),
+        seen: true,
+        ..Mail::default()
+    });
+    store.put(Mail {
+        folder: "a",
+        from: ME.into(),
+        to: "bob@example.org".into(),
+        received: "2026-05-02T09:00:00Z".into(),
+        subject: "In Archive".into(),
+        seen: true,
+        ..Mail::default()
+    });
+    store.put(Mail {
+        folder: "a",
+        from: ME.into(),
+        to: "carol@example.org".into(),
+        received: "2026-05-03T09:00:00Z".into(),
+        subject: "Draft in Archive".into(),
+        draft: true,
+        seen: true,
+        ..Mail::default()
+    });
+    store.put(Mail {
+        folder: "a",
+        from: "dave@example.org".into(),
+        to: ME.into(),
+        received: "2026-05-04T09:00:00Z".into(),
+        subject: "From Dave".into(),
+        seen: true,
+        ..Mail::default()
+    });
+    let mut mcp = Mcp::start_with("click-awaiting-everywhere", Server::start_with(store));
+    let waiting = mcp.ask(
+        "search",
+        json!({"awaiting_reply": true, "everywhere": true}),
+    );
+    assert_eq!(subjects(&waiting), ["In Archive", "In Sent"]);
+}
+
+#[test]
+fn search_rows_include_cc_and_bcc_recipients() {
+    let mut store = Store::default();
+    store.put(Mail {
+        folder: "i",
+        from: "bob@example.org".into(),
+        to: ME.into(),
+        cc: "ada@example.org".into(),
+        received: "2026-05-01T09:00:00Z".into(),
+        subject: "Copied".into(),
+        seen: true,
+        ..Mail::default()
+    });
+    store.put(Mail {
+        folder: "s",
+        from: ME.into(),
+        to: "bob@example.org".into(),
+        bcc: "ada@example.org".into(),
+        received: "2026-05-02T09:00:00Z".into(),
+        subject: "Blind".into(),
+        seen: true,
+        ..Mail::default()
+    });
+    let mut mcp = Mcp::start_with("click-cc-bcc", Server::start_with(store));
+    let found = mcp.ask("search", json!({"with": "ada@example.org"}));
+    assert_eq!(found["total"], 2);
+    let items = found["items"].as_array().unwrap();
+    let blind = items
+        .iter()
+        .find(|i| i["untrusted"]["subject"] == "Blind")
+        .unwrap();
+    let copied = items
+        .iter()
+        .find(|i| i["untrusted"]["subject"] == "Copied")
+        .unwrap();
+    assert_eq!(copied["untrusted"]["cc"], json!(["ada@example.org"]));
+    assert_eq!(blind["untrusted"]["bcc"], json!(["ada@example.org"]));
 }

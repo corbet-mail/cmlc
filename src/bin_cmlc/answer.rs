@@ -237,10 +237,12 @@ fn row(hit: &Hit, folders: &[FolderInfo], zone: &TimeZone) -> Value {
     }
     row["untrusted"] = json!({"from": m.from.first().map(who), "subject": cut(&m.subject, 160),
         "folder": folders_of(hit, folders)});
-    if !m.to.is_empty() {
-        row["untrusted"]["to"] = json!(m.to.iter().take(SHOWN).map(who).collect::<Vec<_>>());
-        if m.to.len() > SHOWN {
-            row["more_to"] = json!(m.to.len() - SHOWN);
+    for (key, list) in [("to", &m.to[..]), ("cc", &m.cc[..]), ("bcc", &m.bcc[..])] {
+        if !list.is_empty() {
+            row["untrusted"][key] = json!(list.iter().take(SHOWN).map(who).collect::<Vec<_>>());
+            if list.len() > SHOWN {
+                row[format!("more_{key}")] = json!(list.len() - SHOWN);
+            }
         }
     }
     if !m.attachments.is_empty() {
@@ -941,9 +943,9 @@ impl Mail {
         let owner = view.account.to_lowercase();
         let sent = with_role(&folders, &[FolderRole::Sent]);
         let drafts = with_role(&folders, &[FolderRole::Drafts]);
-        // only the mail asked about is read: the sent folder, or without one what carries the owner's address
+        // only the mail asked about is read: sent, or with everywhere / no sent folder what carries the owner's address
         if query.folder.is_none() {
-            match sent.is_empty() {
+            match sent.is_empty() || query.everywhere {
                 true => query.from = vec![owner.clone()],
                 false => query.folder = Some("sent".into()),
             }
@@ -1181,18 +1183,12 @@ impl Mail {
         let m = &hit.message;
         let mut item = row(&hit, &folders, &zone);
         item["stable_id"] = json!(m.id.to_string());
-        let lists = [
-            ("other_from", m.from.get(1..).unwrap_or_default()),
-            ("cc", &m.cc[..]),
-            ("bcc", &m.bcc[..]),
-        ];
-        for (key, list) in lists {
-            if !list.is_empty() {
-                item["untrusted"][key] =
-                    json!(list.iter().take(SHOWN).map(who).collect::<Vec<_>>());
-                if list.len() > SHOWN {
-                    item[format!("more_{key}")] = json!(list.len() - SHOWN);
-                }
+        let other_from = m.from.get(1..).unwrap_or_default();
+        if !other_from.is_empty() {
+            item["untrusted"]["other_from"] =
+                json!(other_from.iter().take(SHOWN).map(who).collect::<Vec<_>>());
+            if other_from.len() > SHOWN {
+                item["more_other_from"] = json!(other_from.len() - SHOWN);
             }
         }
         if let Some(mut text) = text {
