@@ -102,6 +102,7 @@ dependencies = [
 [[package]]
 name = "cmlb"
 version = "0.1.0"
+source = "git+https://git.corbet.ch/corbet-mail/cmlb.git?rev=09bb5fc4ad38877b43fde9ed56b85b5409120177#09bb5fc4ad38877b43fde9ed56b85b5409120177"
 dependencies = [
  "cml",
  "cmll",
