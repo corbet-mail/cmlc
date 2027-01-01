@@ -92,7 +92,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cml"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-mail/cml.git?rev=227ac32a7b307c3b0b211cdaacff0a6909ef8b84#227ac32a7b307c3b0b211cdaacff0a6909ef8b84"
+source = "git+https://git.corbet.ch/corbet-mail/cml.git?rev=acb0079368b067b10fc4a87a6143db3b35fe0550#acb0079368b067b10fc4a87a6143db3b35fe0550"
 dependencies = [
  "getrandom 0.4.4",
  "serde",
@@ -102,7 +102,7 @@ dependencies = [
 [[package]]
 name = "cmlb"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-mail/cmlb.git?rev=cb6b8d92d509c846c16f8fa62adcf641f681f596#cb6b8d92d509c846c16f8fa62adcf641f681f596"
+source = "git+https://git.corbet.ch/corbet-mail/cmlb.git?rev=267ac17404a6dfc02918817b2e102e76f31a8a44#267ac17404a6dfc02918817b2e102e76f31a8a44"
 dependencies = [
  "cml",
  "cmll",
@@ -130,7 +130,7 @@ dependencies = [
 [[package]]
 name = "cmll"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-mail/cmll.git?rev=a885a7ea2a5fa09f3d07453324e2ac589e79e89a#a885a7ea2a5fa09f3d07453324e2ac589e79e89a"
+source = "git+https://git.corbet.ch/corbet-mail/cmll.git?rev=01794d2cb2f545bf031cdd845a8b0ff65bba36a2#01794d2cb2f545bf031cdd845a8b0ff65bba36a2"
 dependencies = [
  "base64",
  "httpdate",
